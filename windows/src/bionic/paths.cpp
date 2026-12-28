@@ -216,12 +216,37 @@ void android_name(wchar_t* name) {
     }
 }
 
+namespace {
+
+// Several leading '/' on an Android app-data path still name that path: keep
+// one slash so mapped_path sees Android, not a //host path. Other roots and
+// host paths are left alone.
+const char* app_data_leading_slashes(const char* p, size_t* len) {
+    if (!p || p[0] != '/') return p;
+    size_t slashes = 0;
+    while (slashes < *len && p[slashes] == '/') ++slashes;
+    if (slashes <= 1) return p;
+    const char* path = p + slashes - 1;
+    const size_t n = *len - (slashes - 1);
+    for (const char* root : {"/data/user/0", "/data/data"}) {
+        const size_t m = std::strlen(root);
+        if (n >= m && std::strncmp(path, root, m) == 0 && (n == m || path[m] == '/')) {
+            *len = n;
+            return path;
+        }
+    }
+    return p;
+}
+
+}  // namespace
+
 // Whether host_path() reads `p` as an Android path (one leading '/'), whose
 // names it maps, and not as a host path, which it leaves as it is.
 bool is_android_path(const char* p) {
     if (!p) return false;
     size_t len = std::strlen(p);
     p = meant_path(p, &len);
+    p = app_data_leading_slashes(p, &len);
     return p[0] == '/' && p[1] != '/';
 }
 
@@ -461,6 +486,7 @@ std::wstring mapped_path(const char* p) {
     if (!p) return {};
     size_t len = std::strlen(p);
     p = meant_path(p, &len);
+    p = app_data_leading_slashes(p, &len);
     // A host path (drive letter, UNC, relative): as it is.
     if (p[0] != '/' || p[1] == '/') return to_wide(p, len);
     if (std::strcmp(p, "/dev/null") == 0) return L"NUL";
