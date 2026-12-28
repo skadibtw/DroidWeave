@@ -1,0 +1,4182 @@
+// bionic_guest.c -- guest-side test of the Windows Bionic shim (src/bionic/).
+//
+// Built like the other test guests (build_guest.sh): plain clang for
+// x86_64-linux-android, no NDK, the libc imports declared by hand. Every check
+// goes through the shim exactly as NDK code does, System V calls and Bionic
+// layouts included. bionic_test(dir) returns the number of failed checks and
+// prints one line per check; `dir` is a scratch directory.
+
+typedef unsigned long size_t;
+typedef long ssize_t;
+typedef long off_t;
+typedef int wchar_t;  // 32-bit on Android
+
+int printf(const char*, ...);
+int snprintf(char*, size_t, const char*, ...);
+int sprintf(char*, const char*, ...);
+int asprintf(char**, const char*, ...);
+int sscanf(const char*, const char*, ...);
+int strcmp(const char*, const char*);
+size_t strlen(const char*);
+char* strchr(const char*, int);
+char* strstr(const char*, const char*);
+char* strdup(const char*);
+size_t strlcpy(char*, const char*, size_t);
+int strcasecmp(const char*, const char*);
+long strtol(const char*, char**, int);
+unsigned long strtoul(const char*, char**, int);
+double strtod(const char*, char**);
+int atoi(const char*);
+void* malloc(size_t);
+void free(void*);
+void* memset(void*, int, size_t);
+void* memcpy(void*, const void*, size_t);
+int memcmp(const void*, const void*, size_t);
+int* __errno(void);
+char* strerror(int);
+int isdigit(int);
+int toupper(int);
+size_t wcslen(const wchar_t*);
+int swprintf(wchar_t*, size_t, const wchar_t*, ...);
+
+typedef struct { int __private[10]; } pthread_mutex_t;
+typedef struct { int __private[12]; } pthread_cond_t;
+typedef long pthread_t;
+typedef int pthread_key_t;
+typedef int pthread_once_t;
+int pthread_create(pthread_t*, const void*, void* (*)(void*), void*);
+int pthread_join(pthread_t, void**);
+int pthread_mutex_lock(pthread_mutex_t*);
+int pthread_mutex_unlock(pthread_mutex_t*);
+int pthread_mutex_trylock(pthread_mutex_t*);
+int pthread_cond_wait(pthread_cond_t*, pthread_mutex_t*);
+int pthread_cond_signal(pthread_cond_t*);
+int pthread_key_create(pthread_key_t*, void (*)(void*));
+int pthread_setspecific(pthread_key_t, const void*);
+void* pthread_getspecific(pthread_key_t);
+int pthread_once(pthread_once_t*, void (*)(void));
+pthread_t pthread_self(void);
+
+int open(const char*, int, ...);
+int close(int);
+int fsync(int);
+int fdatasync(int);
+ssize_t read(int, void*, size_t);
+ssize_t write(int, const void*, size_t);
+off_t lseek(int, off_t, int);
+int posix_fallocate(int, off_t, off_t);
+int ftruncate(int, off_t);
+int fallocate(int, int, off_t, off_t);
+int unlink(const char*);
+int mkdir(const char*, unsigned);
+int rmdir(const char*);
+char* getcwd(char*, size_t);
+int chdir(const char*);
+struct stat { unsigned long dev, ino, nlink; unsigned mode, uid, gid; int pad; unsigned long rdev;
+              long size, blksize, blocks, atime, atime_ns, mtime, mtime_ns, ctime, ctime_ns, unused[3]; };
+int stat(const char*, struct stat*);
+typedef struct DIR DIR;
+struct dirent { unsigned long d_ino; long d_off; unsigned short d_reclen; unsigned char d_type; char d_name[256]; };
+DIR* opendir(const char*);
+DIR* fdopendir(int);
+int dirfd(DIR*);
+int openat(int, const char*, int, ...);
+int __openat_2(int, const char*, int);
+int fstatat(int, const char*, struct stat*, int);
+int mkdirat(int, const char*, unsigned);
+int strncmp(const char*, const char*, size_t);
+struct dirent* readdir(DIR*);
+int closedir(DIR*);
+typedef struct FILE FILE;
+FILE* fopen(const char*, const char*);
+int fputs(const char*, FILE*);
+int fprintf(FILE*, const char*, ...);
+int fclose(FILE*);
+char* fgets(char*, int, FILE*);
+
+struct timespec { long tv_sec; long tv_nsec; };
+int clock_gettime(int, struct timespec*);
+double difftime(long, long);
+int getentropy(void*, size_t);
+int nanosleep(const struct timespec*, struct timespec*);
+int __system_property_get(const char*, char*);
+char* getenv(const char*);
+int setenv(const char*, const char*, int);
+int putenv(char*);
+void* mmap(void*, size_t, int, int, int, long);
+int munmap(void*, size_t);
+int mprotect(void*, size_t, int);
+int getrlimit(int, void*);
+int madvise(void*, size_t, int);
+extern char** environ;
+long sysconf(int);
+
+#define EXPORT __attribute__((visibility("default")))
+
+static int failures;
+
+static void check(const char* what, int ok, const char* got) {
+    printf("  [%s] %s%s%s\n", ok ? "PASS" : "FAIL", what, got ? ": " : "", got ? got : "");
+    if (!ok) ++failures;
+}
+
+// <fenv.h> on x86_64 (bionic's fenv_t is 32 bytes: the x87 environment and MXCSR) and bionic's
+// global stack protector guard, set from AT_RANDOM at start.
+typedef struct { unsigned char bytes[32]; } guest_fenv_t;
+int feclearexcept(int);
+int fetestexcept(int);
+int feraiseexcept(int);
+int fegetround(void);
+int fesetround(int);
+int fegetenv(guest_fenv_t*);
+int fesetenv(const guest_fenv_t*);
+int feholdexcept(guest_fenv_t*);
+int feupdateenv(const guest_fenv_t*);
+extern const guest_fenv_t __fe_dfl_env;
+extern unsigned long __stack_chk_guard;
+unsigned long getauxval(unsigned long);
+
+static void test_fenv_and_stack_guard(void) {
+    enum { kInvalid = 0x01, kDivByZero = 0x04, kInexact = 0x20, kAll = 0x3d, kDownward = 0x400,
+           kTowardZero = 0xc00 };
+    feclearexcept(kAll | 0x12);
+    volatile double zero = 0.0, one = 1.0;
+    volatile double inf = one / zero;
+    (void)inf;
+    check("1.0 / 0.0 raises FE_DIVBYZERO", fetestexcept(kAll) & kDivByZero, 0);
+    check("feclearexcept clears it", feclearexcept(kDivByZero) == 0 && !(fetestexcept(kAll) & kDivByZero), 0);
+    check("feraiseexcept sets FE_INVALID", feraiseexcept(kInvalid) == 0 && (fetestexcept(kInvalid) & kInvalid), 0);
+    guest_fenv_t env;
+    check("feholdexcept saves the flags and clears them",
+          feholdexcept(&env) == 0 && fetestexcept(kAll | 0x12) == 0, 0);
+    check("feupdateenv restores them", feupdateenv(&env) == 0 && (fetestexcept(kInvalid) & kInvalid), 0);
+    feclearexcept(kAll | 0x12);
+    check("fegetround is FE_TONEAREST", fegetround() == 0, 0);
+    volatile double three = 3.0;
+    check("fesetround(FE_DOWNWARD)", fesetround(kDownward) == 0 && fegetround() == kDownward, 0);
+    const double down = one / three;
+    fesetround(kTowardZero);
+    check("fesetround(FE_TOWARDZERO) rounds toward zero", fegetround() == kTowardZero && one / three == down, 0);
+    check("fesetround refuses a mode that is not one", fesetround(0x123) != 0 && fegetround() == kTowardZero, 0);
+    check("fesetenv(FE_DFL_ENV) is round to nearest again", fesetenv(&__fe_dfl_env) == 0 && fegetround() == 0, 0);
+    check("fegetenv", fegetenv(&env) == 0, 0);
+    (void)kInexact;
+    const unsigned long random = getauxval(25 /* AT_RANDOM */);
+    unsigned long first8 = 0;
+    if (random) memcpy(&first8, (const void*)random, sizeof first8);
+    check("__stack_chk_guard is AT_RANDOM's first 8 bytes, as bionic sets it",
+          random && __stack_chk_guard == first8 && __stack_chk_guard != 0, 0);
+}
+
+static void check_str(const char* what, const char* got, const char* want) {
+    check(what, strcmp(got, want) == 0, got);
+}
+
+// ---- printf -----------------------------------------------------------------
+static void test_printf(void) {
+    char b[256];
+    snprintf(b, sizeof b, "%d %u %x %ld %lld", -42, 3000000000u, 0xbeef, -9000000000L, 123456789012LL);
+    check_str("snprintf integers", b, "-42 3000000000 beef -9000000000 123456789012");
+    snprintf(b, sizeof b, "%.3f|%8.2f|%-6.1f|%e|%g", 3.14159, 2.5, 1.25, 12345.678, 0.0001);
+    check_str("snprintf doubles", b, "3.142|    2.50|1.2   |1.234568e+04|0.0001");
+    // More than eight doubles and six integers: the rest go on the stack.
+    snprintf(b, sizeof b, "%d %d %d %d %d %d %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f %.0f", 1, 2, 3, 4, 5, 6,
+             1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0);
+    check_str("snprintf stack arguments", b, "1 2 3 4 5 6 1 2 3 4 5 6 7 8 9 10");
+    snprintf(b, sizeof b, "[%s] [%5s] [%-5s] [%.2s] [%c] [%%] [%s]", "abc", "ab", "ab", "abcdef", 'z', (char*)0);
+    check_str("snprintf strings", b, "[abc] [   ab] [ab   ] [ab] [z] [%] [(null)]");
+    snprintf(b, sizeof b, "%*d|%-*d|%.*f", 5, 7, 4, 8, 2, 1.0);
+    check_str("snprintf star width/precision", b, "    7|8   |1.00");
+    static const wchar_t w[] = {'w', 'i', 'd', 'e', 0x5d0, 0};
+    snprintf(b, sizeof b, "%ls", w);
+    check_str("snprintf %ls (32-bit wchar_t)", b, "wide\xd7\x90");
+    snprintf(b, sizeof b, "%p", (void*)0x1234);
+    check_str("snprintf %p", b, "0x1234");
+    // The wide functions: 32-bit text, %s a multibyte string, widths and precisions in characters.
+    static const wchar_t wfmt[] = {'%', 'd', '|', '%', '3', 's', '|', '%', '.', '1', 's', '|', '%', 'l', 's', 0};
+    wchar_t wide[32];
+    int n32 = swprintf(wide, 32, wfmt, 7, "\xd7\x90", "\xd7\x90\xd7\x91", w);
+    snprintf(b, sizeof b, "%d %ls", n32, wide);
+    check_str("swprintf", b, "13 7|  \xd7\x90|\xd7\x90|wide\xd7\x90");
+    n32 = swprintf(wide, 5, wfmt, 7, "ab", "c", w);
+    snprintf(b, sizeof b, "%d %d %ls", n32, *__errno(), wide);
+    check_str("swprintf into a buffer too small", b, "-1 75 7| a");
+    int n = 0;
+    snprintf(b, sizeof b, "abc%nde", &n);
+    check("snprintf %n", n == 3, b);
+    const int len = snprintf(b, 5, "123456789");
+    check("snprintf truncates and counts", len == 9 && strcmp(b, "1234") == 0, b);
+    char* a = 0;
+    asprintf(&a, "%s-%d", "x", 99);
+    check_str("asprintf", a ? a : "(null)", "x-99");
+    free(a);
+    // The way engines read GL_VERSION, plus a 64-bit %ld, a set and a skip.
+    int major = 0, minor = 0;
+    long big = 0;
+    float f = 0;
+    char word[16] = {0};
+    const int got = sscanf("OpenGL ES 3.0 (ANGLE) 9000000000 2.5 abc123", "OpenGL ES %d.%d %*s %ld %f %[a-z]", &major,
+                           &minor, &big, &f, word);
+    snprintf(b, sizeof b, "%d: %d.%d %ld %.1f %s", got, major, minor, big, f, word);
+    check_str("sscanf", b, "5: 3.0 9000000000 2.5 abc");
+}
+
+// ---- strings ------------------------------------------------------------------
+static void test_strings(void) {
+    char b[64];
+    check("strtol 64-bit", strtol("-9000000000", 0, 10) == -9000000000L, 0);
+    check("strtoul hex", strtoul("ffffffffff", 0, 16) == 0xffffffffffUL, 0);
+    check("strtod", strtod("2.5", 0) == 2.5, 0);
+    check("atoi", atoi("1234") == 1234, 0);
+    check("strchr/strstr", strchr("hello", 'l') && strstr("hello", "llo"), 0);
+    check("strcasecmp", strcasecmp("HeLLo", "hello") == 0, 0);
+    char* d = strdup("dup");
+    check_str("strdup", d, "dup");
+    free(d);
+    strlcpy(b, "truncated", 6);
+    check_str("strlcpy", b, "trunc");
+    check("ctype", isdigit('7') && !isdigit('x') && toupper('q') == 'Q', 0);
+    static const wchar_t w[] = {'a', 'b', 'c', 0};
+    check("wcslen (32-bit)", wcslen(w) == 3, 0);
+    check_str("strerror(ENOENT), Linux numbering", strerror(2), "No such file or directory");
+}
+
+// ---- threads --------------------------------------------------------------------
+static pthread_mutex_t g_mu;  // zero: PTHREAD_MUTEX_INITIALIZER
+static pthread_cond_t g_cv;
+static int g_counter, g_ready;
+static pthread_key_t g_key;
+static int g_dtor_runs;
+static pthread_once_t g_once;
+static int g_once_runs;
+
+static void once_fn(void) { ++g_once_runs; }
+static void key_dtor(void* v) { (void)v; ++g_dtor_runs; }
+
+static void* worker(void* arg) {
+    pthread_setspecific(g_key, arg);
+    pthread_once(&g_once, once_fn);
+    for (int i = 0; i < 10000; ++i) {
+        pthread_mutex_lock(&g_mu);
+        ++g_counter;
+        pthread_mutex_unlock(&g_mu);
+    }
+    pthread_mutex_lock(&g_mu);
+    ++g_ready;
+    pthread_cond_signal(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+    return (void*)((long)arg * 2);
+}
+
+// ELF TLS (built with -fno-emulated-tls): a hidden variable reached through the
+// local-dynamic model, an exported one through general-dynamic, and a .tbss
+// array. Every thread must start from the initial values.
+static __thread int t_hidden = 11;
+__attribute__((visibility("default"))) __thread long t_exported = 22;
+static __thread int t_zeroed[64];
+
+static void* tls_worker(void* arg) {
+    long id = (long)arg;
+    int fresh = t_hidden == 11 && t_exported == 22 && t_zeroed[63] == 0;
+    t_hidden += (int)id;
+    t_exported *= id;
+    t_zeroed[63] = (int)id;
+    for (volatile int i = 0; i < 1000; ++i) {}
+    int kept = t_hidden == 11 + id && t_exported == 22 * id && t_zeroed[63] == id;
+    return (void*)(long)(fresh && kept);
+}
+
+static void test_tls(void) {
+    check("TLS initial values on the main thread", t_hidden == 11 && t_exported == 22 && t_zeroed[0] == 0, 0);
+    t_hidden = 100;
+    pthread_t t[3];
+    for (long i = 0; i < 3; ++i) pthread_create(&t[i], 0, tls_worker, (void*)(i + 2));
+    long ok = 1;
+    for (int i = 0; i < 3; ++i) {
+        void* r = 0;
+        pthread_join(t[i], &r);
+        ok &= (long)r;
+    }
+    check("TLS is per thread (3 threads, .tdata and .tbss)", ok == 1, 0);
+    check("TLS of the main thread is untouched by other threads", t_hidden == 100 && t_exported == 22, 0);
+}
+
+// UTF-8 conversion, locales and raw syscalls (libc++ and Chromium use them).
+size_t mbrtowc(wchar_t*, const char*, size_t, void*);
+size_t wcrtomb(char*, wchar_t, void*);
+size_t mbstowcs(wchar_t*, const char*, size_t);
+char* setlocale(int, const char*);
+void* newlocale(int, const char*, void*);
+void* uselocale(void*);
+long syscall(long, ...);
+int gettid(void);
+struct futex_timespec { long tv_sec, tv_nsec; };
+
+static void test_locale_and_syscall(void) {
+    wchar_t c = 0;
+    unsigned st = 0;
+    check("mbrtowc decodes a 3-byte UTF-8 character", mbrtowc(&c, "\xe2\x82\xac!", 4, &st) == 3 && c == 0x20ac, 0);
+    st = 0;
+    int partial = mbrtowc(&c, "\xe2", 1, &st) == (size_t)-2;
+    check("mbrtowc continues a split sequence", partial && mbrtowc(&c, "\x82\xac", 2, &st) == 2 && c == 0x20ac, 0);
+    check("mbrtowc rejects an illegal byte", mbrtowc(&c, "\xff", 1, 0) == (size_t)-1 && *__errno() == 84, 0);
+    char b[8] = {0};
+    check("wcrtomb encodes U+1F600 as 4 bytes",
+          wcrtomb(b, 0x1f600, 0) == 4 && (unsigned char)b[0] == 0xf0 && (unsigned char)b[3] == 0x80, 0);
+    wchar_t w[8];
+    check("mbstowcs converts a string", mbstowcs(w, "a\xc3\xa9z", 8) == 3 && w[1] == 0xe9 && w[3] == 0, 0);
+    void* loc = newlocale(63, "C", 0);
+    check("setlocale and newlocale/uselocale for C and C.UTF-8",
+          setlocale(6, "") != 0 && loc != 0 && uselocale(loc) == (void*)-1 && uselocale(0) == loc, 0);
+    check("syscall(gettid)", syscall(186) == gettid(), 0);
+    unsigned word = 5;
+    struct futex_timespec ts = {0, 2000000};
+    check("futex WAIT on a changed value fails with EAGAIN", syscall(202, &word, 128, 4, 0) == -1 && *__errno() == 11, 0);
+    check("futex WAIT times out with ETIMEDOUT", syscall(202, &word, 128, 5, &ts) == -1 && *__errno() == 110, 0);
+    check("futex WAKE succeeds", syscall(202, &word, 129, 1) >= 0, 0);
+    check("an unknown syscall fails with ENOSYS", syscall(9999) == -1 && *__errno() == 38, 0);
+    // mozjemalloc (Gecko) maps its chunks by raw call: SYS_mmap with the offset as a sixth
+    // argument, then SYS_munmap of the misaligned head.
+    char* raw = (char*)syscall(9, 0L, 1L << 20, 3L, 0x22L, -1L, 0L);
+    int mapped = raw != (char*)-1 && raw != 0 && raw[1 << 19] == 0;
+    if (mapped) raw[1 << 19] = 3;
+    check("syscall(SYS_mmap) maps zeroed, writable memory", mapped && raw[1 << 19] == 3, 0);
+    check("syscall(SYS_munmap) of a mapping's head leaves the rest",
+          mapped && syscall(11, raw, 65536L) == 0 && raw[1 << 19] == 3, 0);
+    check("syscall(SYS_mprotect), then SYS_munmap of the whole mapping",
+          mapped && syscall(10, raw + 65536, 65536L, 1L) == 0 && syscall(11, raw, 1L << 20) == 0, 0);
+}
+
+// Pipes, eventfd, poll and epoll: the wake-up machinery of every event loop.
+int pipe(int[2]);
+int eventfd(unsigned, int);
+struct pollfd { int fd; short events, revents; };
+int poll(struct pollfd*, unsigned long, int);
+int epoll_create1(int);
+struct __attribute__((packed)) epoll_event { unsigned events; unsigned long data; };
+int epoll_ctl(int, int, int, struct epoll_event*);
+int epoll_wait(int, struct epoll_event*, int, int);
+int fcntl(int, int, ...);
+int ioctl(int, int, ...);
+int dup(int);
+int usleep(unsigned);
+struct itimerspec { long interval_sec, interval_nsec, value_sec, value_nsec; };
+int timerfd_create(int, int);
+int timerfd_settime(int, int, const struct itimerspec*, struct itimerspec*);
+int timerfd_gettime(int, struct itimerspec*);
+
+static int g_wake_fd;
+static void* waker(void* arg) {
+    (void)arg;
+    usleep(20000);
+    unsigned long one = 1;
+    write(g_wake_fd, &one, 8);
+    return 0;
+}
+
+size_t malloc_usable_size(const void*);
+int posix_memalign(void**, size_t, size_t);
+static void test_malloc_usable_size(void) {
+    void* p = malloc(100);
+    check("malloc_usable_size of a malloc block is at least its size", p && malloc_usable_size(p) >= 100, 0);
+    free(p);
+    void* q = 0;
+    check("malloc_usable_size of a posix_memalign(64) block", posix_memalign(&q, 64, 200) == 0 && q &&
+              malloc_usable_size(q) >= 200, 0);
+    free(q);
+}
+
+// select with sets sized by nfds, as libtnet (AliExpress) allocates them: the
+// shim reads and writes only the longs nfds covers, and a timeout empties them.
+struct guest_timeval { long tv_sec, tv_usec; };
+int select(int, void*, void*, void*, struct guest_timeval*);
+static void test_select_short_sets(void) {
+    int p[2];
+    if (pipe(p) != 0 || p[0] >= 64) {
+        check("select: a pipe below fd 64", 0, 0);
+        return;
+    }
+    unsigned long* set = malloc(16 * sizeof(unsigned long));
+    for (int i = 1; i < 16; ++i) set[i] = 0xa5a5a5a5a5a5a5a5UL;
+    set[0] = 1UL << p[0];
+    struct guest_timeval tv = {0, 10000};
+    check("select: an empty pipe times out", select(p[0] + 1, set, 0, 0, &tv) == 0, 0);
+    check("select: a timeout empties the set", set[0] == 0, 0);
+    write(p[1], "x", 1);
+    set[0] = 1UL << p[0];
+    tv.tv_sec = 1;
+    tv.tv_usec = 0;
+    check("select: the pipe is readable", select(p[0] + 1, set, 0, 0, &tv) == 1 && set[0] == 1UL << p[0], 0);
+    int untouched = 1;
+    for (int i = 1; i < 16; ++i) untouched &= set[i] == 0xa5a5a5a5a5a5a5a5UL;
+    check("select: nothing written past the longs nfds covers", untouched, 0);
+    free(set);
+    close(p[0]);
+    close(p[1]);
+}
+
+static void test_event_fds(void) {
+    int p[2];
+    char b[16] = {0};
+    check("pipe write/read", pipe(p) == 0 && write(p[1], "ping", 4) == 4 && read(p[0], b, 16) == 4 && !strcmp(b, "ping"), b);
+    struct pollfd pf = {p[0], 1, 0};
+    check("poll: empty pipe times out", poll(&pf, 1, 10) == 0, 0);
+    write(p[1], "x", 1);
+    check("poll: pipe readable", poll(&pf, 1, 100) == 1 && (pf.revents & 1), 0);
+    read(p[0], b, 1);
+    fcntl(p[0], 4, 04000);  // F_SETFL O_NONBLOCK
+    check("non-blocking empty read is EAGAIN", read(p[0], b, 1) == -1 && *__errno() == 11, 0);
+    close(p[1]);
+    check("read after the writer closed is EOF", read(p[0], b, 1) == 0, 0);
+    close(p[0]);
+
+    const int efd = eventfd(0, 0);
+    const int ep = epoll_create1(0);
+    struct epoll_event ev = {1, 42};
+    check("epoll_ctl ADD an eventfd", efd >= 0 && ep >= 0 && epoll_ctl(ep, 1, efd, &ev) == 0, 0);
+    g_wake_fd = efd;
+    pthread_t t;
+    pthread_create(&t, 0, waker, 0);
+    struct epoll_event out[4];
+    const int n = epoll_wait(ep, out, 4, 2000);
+    check("epoll_wait wakes when another thread writes the eventfd", n == 1 && out[0].data == 42 && (out[0].events & 1), 0);
+    unsigned long v = 0;
+    check("eventfd read returns the count", read(efd, &v, 8) == 8 && v == 1, 0);
+    pthread_join(t, 0);
+    check("epoll_wait times out once drained", epoll_wait(ep, out, 4, 10) == 0, 0);
+    close(ep);
+    close(efd);
+
+    // timerfd: Flutter's message loop sleeps on one in epoll_wait.
+    const int tfd = timerfd_create(1, 04000);  // CLOCK_MONOTONIC, TFD_NONBLOCK
+    const int ep2 = epoll_create1(0);
+    struct epoll_event tev = {1, 7};
+    check("timerfd_create + epoll_ctl ADD", tfd >= 0 && ep2 >= 0 && epoll_ctl(ep2, 1, tfd, &tev) == 0, 0);
+    check("a disarmed timerfd reads EAGAIN", read(tfd, &v, 8) == -1 && *__errno() == 11, 0);
+    struct itimerspec its = {0, 0, 0, 30000000};  // once, in 30 ms
+    check("timerfd_settime", timerfd_settime(tfd, 0, &its, 0) == 0, 0);
+    struct itimerspec left = {0, 0, 0, 0};
+    check("timerfd_gettime shows it armed", timerfd_gettime(tfd, &left) == 0 && left.value_sec == 0 &&
+              left.value_nsec > 0 && left.value_nsec <= 30000000, 0);
+    check("epoll_wait sleeps until the timer is not due", epoll_wait(ep2, out, 4, 5) == 0, 0);
+    const int tn = epoll_wait(ep2, out, 4, 2000);
+    check("epoll_wait wakes when the timer fires", tn == 1 && out[0].data == 7, 0);
+    v = 0;
+    check("timerfd read returns one expiration", read(tfd, &v, 8) == 8 && v == 1, 0);
+    check("a one-shot timerfd is disarmed after it fired", read(tfd, &v, 8) == -1 && *__errno() == 11, 0);
+    close(ep2);
+    close(tfd);
+}
+
+// Sockets on Winsock: a loopback TCP exchange, IPv6 addresses, name lookup.
+struct sockaddr_in { unsigned short family, port; unsigned addr; char zero[8]; };
+struct sockaddr_in6 { unsigned short family, port; unsigned flowinfo; unsigned char addr[16]; unsigned scope; };
+struct addrinfo { int flags, family, socktype, protocol; unsigned addrlen; char* canonname; void* addr; struct addrinfo* next; };
+int socket(int, int, int);
+int bind(int, const void*, unsigned);
+int listen(int, int);
+int accept(int, void*, unsigned*);
+int connect(int, const void*, unsigned);
+int getsockname(int, void*, unsigned*);
+int setsockopt(int, int, int, const void*, unsigned);
+int getsockopt(int, int, int, void*, unsigned*);
+long send(int, const void*, size_t, int);
+long recv(int, void*, size_t, int);
+int socketpair(int, int, int, int[2]);
+int getaddrinfo(const char*, const char*, const struct addrinfo*, struct addrinfo**);
+void freeaddrinfo(struct addrinfo*);
+int inet_pton(int, const char*, void*);
+const char* inet_ntop(int, const void*, char*, unsigned);
+
+static int g_listener;
+static void* echo_server(void* arg) {
+    (void)arg;
+    int c = accept(g_listener, 0, 0);
+    char b[32];
+    long n = recv(c, b, sizeof b, 0);
+    if (n > 0) send(c, b, (size_t)n, 0);
+    close(c);
+    return 0;
+}
+
+static void test_sockets(void) {
+    g_listener = socket(2, 1, 0);  // AF_INET, SOCK_STREAM
+    int one = 1;
+    struct sockaddr_in a = {2, 0, 0x0100007f, {0}};  // 127.0.0.1, any port
+    unsigned len = sizeof a;
+    check("socket/setsockopt(SO_REUSEADDR)/bind/listen",
+          g_listener >= 0 && setsockopt(g_listener, 1, 2, &one, 4) == 0 && bind(g_listener, &a, sizeof a) == 0 &&
+              listen(g_listener, 1) == 0 && getsockname(g_listener, &a, &len) == 0 && a.family == 2 && a.port != 0,
+          0);
+    pthread_t t;
+    pthread_create(&t, 0, echo_server, 0);
+    int c = socket(2, 1, 0);
+    char b[32] = {0};
+    check("connect + send + recv over loopback TCP",
+          connect(c, &a, sizeof a) == 0 && send(c, "echo", 4, 0) == 4 && recv(c, b, sizeof b, 0) == 4 && !strcmp(b, "echo"), b);
+    struct pollfd pf = {c, 1, 0};
+    check("poll on a socket: readable at EOF", poll(&pf, 1, 1000) == 1 && read(c, b, 1) == 0, 0);
+    int err = -1;
+    len = 4;
+    check("getsockopt(SO_ERROR) is 0", getsockopt(c, 1, 4, &err, &len) == 0 && err == 0, 0);
+    close(c);
+    pthread_join(t, 0);
+    close(g_listener);
+
+    int sv[2];
+    check("socketpair passes data both ways",
+          socketpair(1, 1, 0, sv) == 0 && write(sv[0], "a", 1) == 1 && read(sv[1], b, 1) == 1 && b[0] == 'a' &&
+              write(sv[1], "b", 1) == 1 && read(sv[0], b, 1) == 1 && b[0] == 'b', 0);
+    close(sv[0]);
+    close(sv[1]);
+
+    struct sockaddr_in6 a6;
+    char text[64];
+    check("inet_pton/inet_ntop with Linux's AF_INET6 (10)",
+          inet_pton(10, "::1", a6.addr) == 1 && inet_ntop(10, a6.addr, text, sizeof text) && !strcmp(text, "::1"), text);
+    struct addrinfo hints = {4, 2, 1, 0, 0, 0, 0, 0};  // AI_NUMERICHOST, AF_INET, SOCK_STREAM
+    struct addrinfo* res = 0;
+    int ok = getaddrinfo("127.0.0.1", "80", &hints, &res) == 0 && res && res->family == 2 && res->addrlen == 16 &&
+             ((struct sockaddr_in*)res->addr)->port == 0x5000;
+    check("getaddrinfo (numeric) in bionic's addrinfo layout", ok, 0);
+    if (res) freeaddrinfo(res);
+}
+
+// socketpair's ends carry descriptors (SCM_RIGHTS) and keep a SOCK_SEQPACKET pair's message
+// boundaries, as an AF_UNIX pair does on Linux: Chromium's mojo sends its child processes every
+// shared-memory region and channel this way. Here within one process; BinderTransportTest sends an
+// end to another process and the descriptors back over it.
+struct guest_iovec { void* base; size_t len; };
+struct guest_msghdr { void* name; unsigned namelen; struct guest_iovec* iov; size_t iovlen; void* control;
+                      size_t controllen; int flags; };
+struct guest_cmsg_fd { size_t len; int level, type; int fd; int pad; };
+long sendmsg(int, const struct guest_msghdr*, int);
+long recvmsg(int, struct guest_msghdr*, int);
+int ASharedMemory_create(const char*, size_t);
+size_t ASharedMemory_getSize(int);
+int ASharedMemory_setProt(int, int);
+
+static long send_with_fd(int sock, const char* bytes, size_t n, int fd) {
+    struct guest_iovec v = {(void*)bytes, n};
+    struct guest_cmsg_fd c = {sizeof(size_t) + 2 * sizeof(int) + sizeof(int), 1, 1, fd, 0};  // SOL_SOCKET, SCM_RIGHTS
+    struct guest_msghdr m = {0, 0, &v, 1, fd >= 0 ? &c : 0, fd >= 0 ? sizeof c : 0, 0};
+    return sendmsg(sock, &m, 0);
+}
+static long recv_with_fd(int sock, char* buf, size_t n, int* fd) {
+    struct guest_iovec v = {buf, n};
+    struct guest_cmsg_fd c = {0, 0, 0, -1, 0};
+    struct guest_msghdr m = {0, 0, &v, 1, &c, sizeof c, 0};
+    const long r = recvmsg(sock, &m, 0);
+    *fd = r >= 0 && m.controllen >= sizeof(size_t) + 3 * sizeof(int) && c.level == 1 && c.type == 1 ? c.fd : -1;
+    return r;
+}
+
+static void test_socketpair_rights(void) {
+    int sv[2];
+    char b[16] = {0};
+    int got = -1;
+    const int region = ASharedMemory_create("passed", 8192);
+    char* w = region > 2 ? mmap(0, 8192, 3, 1, region, 0) : (char*)-1;
+    if (w != (char*)-1) memcpy(w, "shared bytes", 13);
+    check("SCM_RIGHTS over a socketpair: a read-only ASharedMemory region arrives as a new descriptor",
+          socketpair(1, 1, 0, sv) == 0 && region > 2 && ASharedMemory_setProt(region, 1) == 0 &&
+              send_with_fd(sv[0], "R", 1, region) == 1 && recv_with_fd(sv[1], b, sizeof b, &got) == 1 && b[0] == 'R' &&
+              got > 2 && got != region, 0);
+    char* r = got > 2 ? mmap(0, 8192, 1, 1, got, 0) : (char*)-1;
+    check("...the same region: its size, its protection mask (PROT_READ) and its bytes",
+          got > 2 && ASharedMemory_getSize(got) == 8192 && ioctl(got, 0x7706, 0) == 1 && r != (char*)-1 &&
+              !strcmp(r, "shared bytes"), r != (char*)-1 ? r : 0);
+    if (r != (char*)-1) munmap(r, 8192);
+    if (w != (char*)-1) munmap(w, 8192);
+    if (got > 2) close(got);
+    if (region > 2) close(region);
+
+    // A read takes the descriptors of the first record it reads and stops before the next one that
+    // carries its own; read() closes what it does not take.
+    int p[2];
+    pipe(p);
+    const int file = dup(1);
+    check("a stream read stops before a record that carries descriptors",
+          write(sv[0], "ab", 2) == 2 && send_with_fd(sv[0], "c", 1, file) == 1 && read(sv[1], b, sizeof b) == 2 &&
+              b[0] == 'a' && recv_with_fd(sv[1], b, sizeof b, &got) == 1 && b[0] == 'c' && got > 2, 0);
+    if (got > 2) close(got);
+    // An eventfd can: its counter is shared from then on (fd.cpp, SharedEvent).
+    {
+        const int ev = eventfd(0, 04000);  // EFD_NONBLOCK
+        int arrived = -1;
+        unsigned long long one = 1, got_count = 0;
+        check("an eventfd crosses a socketpair (SCM_RIGHTS) and shares its counter",
+              ev >= 0 && send_with_fd(sv[0], "e", 1, ev) == 1 && recv_with_fd(sv[1], b, sizeof b, &arrived) == 1 &&
+                  arrived >= 0 && write(ev, &one, 8) == 8 && read(arrived, &got_count, 8) == 8 && got_count == 1 &&
+                  read(arrived, &got_count, 8) == -1 && *__errno() == 11, 0);
+        struct pollfd pe = {arrived, 1, 0};
+        write(arrived, &one, 8);
+        check("...and a write to one end makes the other readable for poll", poll(&pe, 1, 1000) == 1 && (pe.revents & 1) &&
+              read(ev, &got_count, 8) == 8 && got_count == 1, 0);
+        if (arrived >= 0) close(arrived);
+        if (ev >= 0) close(ev);
+    }
+    check("a pipe cannot leave the process: sendmsg fails with EBADF and sends nothing",
+          send_with_fd(sv[0], "x", 1, p[0]) == -1 && *__errno() == 9, 0);
+    close(file);
+    close(p[0]);
+    close(p[1]);
+    const int fl = fcntl(sv[1], 3);
+    check("a non-blocking end with nothing to read: EAGAIN",
+          fcntl(sv[1], 4, fl | 04000) == 0 && read(sv[1], b, sizeof b) == -1 && *__errno() == 11, 0);
+    close(sv[0]);
+    check("...and 0 (end of stream) once the other end is closed", read(sv[1], b, sizeof b) == 0, 0);
+    close(sv[1]);
+
+    check("a SOCK_SEQPACKET pair keeps message boundaries",
+          socketpair(1, 5, 0, sv) == 0 && write(sv[0], "xy", 2) == 2 && write(sv[0], "z", 1) == 1 &&
+              read(sv[1], b, sizeof b) == 2 && read(sv[1], b, sizeof b) == 1 && b[0] == 'z', 0);
+    close(sv[0]);
+    close(sv[1]);
+}
+
+// socketpair is every app's, not only Chromium's, so its ends keep Linux's stream semantics under the
+// framing: a blocking write is written whole however long (records are at most 256 KiB), a read with
+// MSG_WAITALL waits for all it asked, close() and shutdown() do not wait for the bytes still going out
+// and those bytes arrive, and an end sent on to another owner keeps the descriptor it had read.
+int shutdown(int, int);
+#define SP_BIG (1024 * 1024)
+static int g_sp_fd;
+static long g_sp_got;
+static unsigned char* g_sp_buf;
+static void* sp_reader(void* arg) {
+    (void)arg;
+    long n;
+    g_sp_got = 0;
+    while ((n = read(g_sp_fd, g_sp_buf + g_sp_got, SP_BIG + 1 - (size_t)g_sp_got)) > 0) g_sp_got += n;
+    return 0;
+}
+static void* sp_late_byte(void* arg) {
+    (void)arg;
+    usleep(100000);
+    write(g_sp_fd, "w", 1);
+    return 0;
+}
+static long sp_ms(void) {
+    struct timespec t;
+    clock_gettime(1, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void test_socketpair_semantics(void) {
+    int sv[2];
+    char b[16] = {0};
+    pthread_t t;
+    unsigned char* out = malloc(SP_BIG);
+    g_sp_buf = malloc(SP_BIG + 1);
+    for (long i = 0; i < SP_BIG; ++i) out[i] = (unsigned char)(i * 7 + i / 251);
+
+    // A blocking write of 1 MiB: four records, all of it written, in order.
+    long w = -1;
+    if (socketpair(1, 1, 0, sv) == 0) {
+        g_sp_fd = sv[1];
+        pthread_create(&t, 0, sp_reader, 0);
+        w = write(sv[0], out, SP_BIG);
+        close(sv[0]);
+        pthread_join(t, 0);
+        close(sv[1]);
+    }
+    check("a blocking 1 MiB write on a stream socketpair is written whole and arrives whole",
+          w == SP_BIG && g_sp_got == SP_BIG && !memcmp(out, g_sp_buf, SP_BIG), 0);
+
+    // MSG_WAITALL (0x100): the read waits for the byte that comes 100 ms later.
+    long r = -1, r2 = -1;
+    if (socketpair(1, 1, 0, sv) == 0) {
+        write(sv[0], "ab", 2);
+        g_sp_fd = sv[0];
+        pthread_create(&t, 0, sp_late_byte, 0);
+        r = recv(sv[1], b, 3, 0x100);
+        pthread_join(t, 0);
+        write(sv[0], "x", 1);
+        close(sv[0]);
+        r2 = recv(sv[1], b + 3, 4, 0x100);
+        close(sv[1]);
+    }
+    check("recv(MSG_WAITALL) on a stream socketpair waits for the whole request",
+          r == 3 && !memcmp(b, "abw", 3), b);
+    check("...and returns what there is when the stream ends first", r2 == 1 && b[3] == 'x', 0);
+
+    // A non-blocking writer fills the pair (its peer does not read): the last record is still going
+    // out. shutdown(SHUT_WR) and close() return at once; every byte arrives, then the end of stream.
+    long total = 0, n = 0, got = 0, shut_ms = -1, close_ms = -1;
+    int sh = -1, full = 0;
+    if (socketpair(1, 1, 0, sv) == 0 && fcntl(sv[0], 4, fcntl(sv[0], 3) | 04000) == 0) {
+        while (total < 64L * SP_BIG && (n = write(sv[0], out, 65536)) > 0) total += n;
+        full = n == -1 && *__errno() == 11;
+        long t0 = sp_ms();
+        sh = shutdown(sv[0], 1);
+        shut_ms = sp_ms() - t0;
+        t0 = sp_ms();
+        close(sv[0]);
+        close_ms = sp_ms() - t0;
+        while ((n = read(sv[1], g_sp_buf, SP_BIG)) > 0) got += n;
+        close(sv[1]);
+    }
+    check("a non-blocking writer whose peer does not read fills the socketpair: EAGAIN", full && total > 0, 0);
+    check("shutdown(SHUT_WR) with bytes still going out returns at once", sh == 0 && shut_ms >= 0 && shut_ms < 500, 0);
+    check("close() with bytes still going out returns at once", close_ms >= 0 && close_ms < 500, 0);
+    check("...and every byte written arrives, then the end of stream", n == 0 && got == total, 0);
+    // close() alone, the same way.
+    total = got = 0;
+    close_ms = -1;
+    full = 0;
+    if (socketpair(1, 1, 0, sv) == 0 && fcntl(sv[0], 4, fcntl(sv[0], 3) | 04000) == 0) {
+        while (total < 64L * SP_BIG && (n = write(sv[0], out, 65536)) > 0) total += n;
+        full = n == -1 && *__errno() == 11;
+        const long t0 = sp_ms();
+        close(sv[0]);
+        close_ms = sp_ms() - t0;
+        while ((n = read(sv[1], g_sp_buf, SP_BIG)) > 0) got += n;
+        close(sv[1]);
+    }
+    check("close() alone with bytes still going out returns at once, and they all arrive",
+          full && close_ms >= 0 && close_ms < 500 && n == 0 && got == total, 0);
+
+    // An end that read a record with a descriptor, not yet delivered, is sent on (SCM_RIGHTS): its new
+    // descriptor delivers the record with the descriptor, which is still the same region.
+    int a[2] = {-1, -1}, c[2] = {-1, -1}, moved = -1, kept = -1;
+    const int region = ASharedMemory_create("kept", 4096);
+    char* wr = region > 2 ? mmap(0, 4096, 3, 1, region, 0) : (char*)-1;
+    if (wr != (char*)-1) memcpy(wr, "kept bytes", 11);
+    if (socketpair(1, 1, 0, a) == 0 && socketpair(1, 1, 0, c) == 0 && region > 2) {
+        struct pollfd pf = {a[1], 1, 0};
+        if (send_with_fd(a[0], "k", 1, region) == 1 && poll(&pf, 1, 1000) == 1 &&
+            send_with_fd(c[0], "e", 1, a[1]) == 1 && recv_with_fd(c[1], b, sizeof b, &moved) == 1) {
+            b[0] = 0;
+            if (moved >= 0) recv_with_fd(moved, b, sizeof b, &kept);
+        }
+    }
+    char* rd = kept > 2 ? mmap(0, 4096, 1, 1, kept, 0) : (char*)-1;
+    check("a socketpair end sent on keeps the descriptor it had read and not delivered",
+          moved >= 0 && b[0] == 'k' && kept > 2 && rd != (char*)-1 && !strcmp(rd, "kept bytes"), b);
+    if (rd != (char*)-1) munmap(rd, 4096);
+    if (wr != (char*)-1) munmap(wr, 4096);
+    if (kept > 2) close(kept);
+    if (moved >= 0) close(moved);
+    for (int i = 0; i < 2; ++i) {
+        if (a[i] >= 0) close(a[i]);
+        if (c[i] >= 0) close(c[i]);
+    }
+    if (region > 2) close(region);
+    free(out);
+    free(g_sp_buf);
+}
+
+// Datagrams, multicast, interface names, and epoll on sockets: what a
+// Flutter or Rust app's discovery and event loop are made of. Loopback only.
+long sendto(int, const void*, size_t, int, const void*, unsigned);
+long recvfrom(int, void*, size_t, int, void*, unsigned*);
+struct ifaddrs { struct ifaddrs* next; char* name; unsigned flags; void* addr; void* netmask; void* broadaddr; void* data; };
+int getifaddrs(struct ifaddrs**);
+void freeifaddrs(struct ifaddrs*);
+unsigned if_nametoindex(const char*);
+char* if_indextoname(unsigned, char*);
+struct if_nameindex { unsigned index; char* name; };
+struct if_nameindex* if_nameindex(void);
+void if_freenameindex(struct if_nameindex*);
+struct ip_mreq { unsigned multiaddr, interface; };
+// struct group_req: the interface index, padding, a sockaddr_storage of 128 bytes.
+struct group_req { unsigned interface; unsigned pad; struct sockaddr_in group; char rest[112]; };
+struct linger { int onoff, linger; };
+
+// The errno of a failed call, for the check's line.
+static const char* why(int ok) { return ok ? 0 : strerror(*__errno()); }
+
+static long ms_now(int clock) {
+    struct timespec t;
+    clock_gettime(clock, &t);
+    return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+// A UDP socket on `addr`, any port, which is returned in network order.
+static int udp_bound(unsigned addr, unsigned short* port) {
+    const int s = socket(2, 2, 0);  // AF_INET, SOCK_DGRAM
+    int one = 1;
+    struct sockaddr_in a = {2, 0, addr, {0}};
+    unsigned len = sizeof a;
+    if (s < 0 || setsockopt(s, 1, 2, &one, 4) != 0 || bind(s, &a, sizeof a) != 0 || getsockname(s, &a, &len) != 0) return -1;
+    *port = a.port;
+    return s;
+}
+
+// Sends `text` to group:port and expects it on `rx`. 1 received, 0 not, -1
+// the host has no route for multicast (no network at all): nothing to test.
+static int multicast_round_trip(int rx, unsigned group, unsigned short port, const char* text) {
+    const int tx = socket(2, 2, 0);
+    unsigned char ttl = 1, loop = 1;  // one byte each, as BSD code sets them
+    struct sockaddr_in to = {2, port, group, {0}};
+    int result = 0;
+    if (setsockopt(tx, 0, 33, &ttl, 1) != 0 || setsockopt(tx, 0, 34, &loop, 1) != 0) result = 0;
+    else if (sendto(tx, text, strlen(text), 0, &to, sizeof to) != (long)strlen(text)) {
+        const int e = *__errno();
+        result = (e == 101 || e == 113 || e == 100 || e == 99) ? -1 : 0;  // ENETUNREACH, EHOSTUNREACH, ENETDOWN, EADDRNOTAVAIL
+    } else {
+        struct pollfd pf = {rx, 1, 0};
+        char b[32] = {0};
+        result = poll(&pf, 1, 2000) == 1 && recvfrom(rx, b, sizeof b, 0, 0, 0) == (long)strlen(text) && !strcmp(b, text);
+    }
+    close(tx);
+    return result;
+}
+
+static int g_late_fd;
+static void* late_writer(void* arg) {
+    (void)arg;
+    usleep(100000);
+    write(g_late_fd, "w", 1);
+    return 0;
+}
+
+static void test_network(void) {
+    // A datagram over loopback.
+    unsigned short port = 0;
+    const int rx = udp_bound(0x0100007f, &port);
+    const int tx = socket(2, 2, 0);
+    struct sockaddr_in to = {2, port, 0x0100007f, {0}}, from = {0, 0, 0, {0}};
+    unsigned from_len = sizeof from;
+    char b[32] = {0};
+    struct pollfd pf = {rx, 1, 0};
+    check("UDP: sendto, poll and recvfrom over loopback",
+          rx >= 0 && tx >= 0 && sendto(tx, "dgram", 5, 0, &to, sizeof to) == 5 && poll(&pf, 1, 2000) == 1 &&
+              recvfrom(rx, b, sizeof b, 0, &from, &from_len) == 5 && !strcmp(b, "dgram") && from.family == 2 &&
+              from.addr == 0x0100007f, b);
+
+    // A buffer shorter than the datagram (Winsock's WSAEMSGSIZE): its first bytes, as on Linux. Dart's
+    // RawDatagramSocket asks whether one waits with a 1-byte MSG_PEEK and raises no read event when
+    // that fails (issue #375); MSG_TRUNC returns the whole length; a cut read drops the rest.
+    char one_byte = 0, big[64] = {0};
+    long peek = -1, trunc = -1, cut = -1;
+    if (sendto(tx, "ntp-answer", 10, 0, &to, sizeof to) == 10 && poll(&pf, 1, 2000) == 1) {
+        peek = recvfrom(rx, &one_byte, 1, 2, 0, 0);            // MSG_PEEK
+        trunc = recvfrom(rx, big, 0, 2 | 0x20, 0, 0);          // MSG_PEEK | MSG_TRUNC
+        cut = recvfrom(rx, big, 3, 0, 0, 0);                   // takes "ntp", drops the rest
+    }
+    check("UDP: a 1-byte MSG_PEEK of a longer datagram returns its first byte; MSG_TRUNC its length",
+          peek == 1 && one_byte == 'n' && trunc == 10 && cut == 3 && !memcmp(big, "ntp", 3) &&
+              recvfrom(rx, big, sizeof big, 0x40, 0, 0) == -1 && *__errno() == 11,  // MSG_DONTWAIT: nothing left
+          0);
+
+    // Options: mapped, translated, accepted as tuning, refused.
+    int one = 1, v = 0;
+    unsigned len = 4;
+    check("setsockopt(SO_REUSEPORT) on a datagram socket is SO_REUSEADDR",
+          setsockopt(tx, 1, 15, &one, 4) == 0 && getsockopt(tx, 1, 15, &v, &len) == 0 && v == 1, 0);
+    check("setsockopt(SO_PRIORITY) only tunes: accepted", setsockopt(tx, 1, 12, &one, 4) == 0, 0);
+    check("setsockopt(SOL_UDP, UDP_SEGMENT) is ENOPROTOOPT, not a silent success",
+          setsockopt(tx, 17, 103, &one, 4) == -1 && *__errno() == 92, 0);
+    check("setsockopt of an unknown option is ENOPROTOOPT", setsockopt(tx, 1, 250, &one, 4) == -1 && *__errno() == 92, 0);
+    const int tcp = socket(2, 1, 0);
+    struct linger lin = {1, 7}, lout = {0, 0};
+    len = sizeof lout;
+    check("SO_LINGER keeps Linux's two ints (on, 7 s)",
+          setsockopt(tcp, 1, 13, &lin, sizeof lin) == 0 && getsockopt(tcp, 1, 13, &lout, &len) == 0 && len == 8 &&
+              lout.onoff == 1 && lout.linger == 7, 0);
+    int idle = 30;
+    int ok = setsockopt(tcp, 6, 4, &idle, 4) == 0;
+    check("setsockopt(TCP_KEEPIDLE)", ok, why(ok));
+    v = -1, len = 4;
+    check("getsockopt(SO_DOMAIN) is AF_INET", getsockopt(tcp, 1, 39, &v, &len) == 0 && v == 2, 0);
+    close(tcp);
+    close(tx);
+    close(rx);
+
+    // Interface names and indexes agree with getifaddrs.
+    struct ifaddrs* list = 0;
+    char name[16] = {0}, back[16] = {0};
+    check("getifaddrs lists an interface", getifaddrs(&list) == 0 && list && list->name, 0);
+    if (list && list->name) strlcpy(name, list->name, sizeof name);
+    if (list) freeifaddrs(list);
+    const unsigned index = if_nametoindex(name);
+    check("if_nametoindex of a getifaddrs name, and if_indextoname back", index != 0 && if_indextoname(index, back) == back &&
+              !strcmp(back, name), name);
+    check("if_nametoindex of no interface is 0 (ENODEV)", if_nametoindex("nope7") == 0 && *__errno() == 19, 0);
+    check("if_indextoname of no index is NULL (ENXIO)", if_indextoname(0x7ffffff0, back) == 0 && *__errno() == 6, 0);
+    struct if_nameindex* all = if_nameindex();
+    int listed = 0;
+    for (struct if_nameindex* i = all; i && i->index; ++i) listed += i->index == index && !strcmp(i->name, name);
+    check("if_nameindex lists it once, and ends with index 0", listed == 1, 0);
+    if (all) if_freenameindex(all);
+
+    // Multicast: the IPv4 option, then the protocol-independent one Dart and
+    // libuv use, on the default interface.
+    const int m = udp_bound(0, &port);
+    struct ip_mreq mreq = {0x014dffef, 0};  // 239.255.77.1
+    ok = m >= 0 && setsockopt(m, 0, 35, &mreq, sizeof mreq) == 0;
+    check("setsockopt(IP_ADD_MEMBERSHIP)", ok, why(ok));
+    int got = multicast_round_trip(m, mreq.multiaddr, port, "mreq");
+    check(got < 0 ? "SKIP (no multicast route): a datagram to the IP_ADD_MEMBERSHIP group arrives"
+                  : "a datagram to the IP_ADD_MEMBERSHIP group arrives", got != 0, 0);
+    check("setsockopt(IP_DROP_MEMBERSHIP)", setsockopt(m, 0, 36, &mreq, sizeof mreq) == 0, 0);
+    struct group_req greq;
+    memset(&greq, 0, sizeof greq);
+    greq.group.family = 2;
+    greq.group.addr = 0x024dffef;  // 239.255.77.2
+    ok = sizeof greq == 136 && setsockopt(m, 0, 42, &greq, sizeof greq) == 0;
+    check("setsockopt(MCAST_JOIN_GROUP) with Linux's struct group_req", ok, why(ok));
+    got = multicast_round_trip(m, greq.group.addr, port, "greq");
+    check(got < 0 ? "SKIP (no multicast route): a datagram to the MCAST_JOIN_GROUP group arrives"
+                  : "a datagram to the MCAST_JOIN_GROUP group arrives", got != 0, 0);
+    ok = setsockopt(m, 0, 45, &greq, sizeof greq) == 0;
+    check("setsockopt(MCAST_LEAVE_GROUP)", ok, why(ok));
+    check("MCAST_JOIN_GROUP with a short struct is EINVAL", setsockopt(m, 0, 42, &greq, 16) == -1 && *__errno() == 22, 0);
+    close(m);
+
+    // epoll on a connected socket. Edge-triggered "writable" is one event,
+    // not one per call: reported level-triggered, an idle Dart or tokio loop
+    // never slept.
+    int sv[2];
+    struct epoll_event out[4];
+    const int ep = epoll_create1(0);
+    struct epoll_event ev = {0x80000004u, 5};  // EPOLLOUT | EPOLLET
+    check("epoll_ctl ADD a socket, EPOLLOUT|EPOLLET", socketpair(1, 1, 0, sv) == 0 && ep >= 0 && epoll_ctl(ep, 1, sv[0], &ev) == 0, 0);
+    check("EPOLLOUT|EPOLLET on a connected socket is reported", epoll_wait(ep, out, 4, 1000) == 1 && (out[0].events & 4) &&
+              out[0].data == 5, 0);
+    long t0 = ms_now(1), cpu0 = ms_now(3);
+    int n = epoll_wait(ep, out, 4, 300);
+    long waited = ms_now(1) - t0, cpu = ms_now(3) - cpu0;
+    char text[64];
+    snprintf(text, sizeof text, "%d event(s), %ld ms, %ld ms of processor time", n, waited, cpu);
+    check("...once: the next epoll_wait sleeps its whole 300 ms", n == 0 && waited >= 280 && waited < 3000, text);
+    check("...and uses no processor time doing so", cpu < 100, text);
+
+    // Edge-triggered "readable": an event when data arrives, none while it
+    // lies unread, one again after a read.
+    ev.events = 0x80000001u;  // EPOLLIN | EPOLLET
+    check("EPOLL_CTL_MOD to EPOLLIN|EPOLLET: nothing to read, no event", epoll_ctl(ep, 3, sv[0], &ev) == 0 &&
+              epoll_wait(ep, out, 4, 30) == 0, 0);
+    write(sv[1], "1", 1);
+    check("EPOLLIN|EPOLLET: an event when data arrives", epoll_wait(ep, out, 4, 2000) == 1 && (out[0].events & 1), 0);
+    check("EPOLLIN|EPOLLET: none again while the data is unread", epoll_wait(ep, out, 4, 50) == 0, 0);
+    check("...and none after it was read", read(sv[0], b, 1) == 1 && epoll_wait(ep, out, 4, 50) == 0, 0);
+    write(sv[1], "2", 1);
+    check("EPOLLIN|EPOLLET: an event for the next arrival", epoll_wait(ep, out, 4, 2000) == 1 && (out[0].events & 1), 0);
+    read(sv[0], b, 1);
+
+    // A blocking wait on a socket wakes when data arrives, not on a period.
+    g_late_fd = sv[1];
+    pthread_t t;
+    pthread_create(&t, 0, late_writer, 0);
+    t0 = ms_now(1);
+    n = epoll_wait(ep, out, 4, 5000);
+    waited = ms_now(1) - t0;
+    snprintf(text, sizeof text, "%d event(s) after %ld ms", n, waited);
+    check("epoll_wait on a socket wakes when another thread sends", n == 1 && waited >= 50 && waited < 3000, text);
+    pthread_join(t, 0);
+    read(sv[0], b, 1);
+    pf.fd = sv[0];
+    t0 = ms_now(1), cpu0 = ms_now(3);
+    n = poll(&pf, 1, 300);
+    waited = ms_now(1) - t0, cpu = ms_now(3) - cpu0;
+    snprintf(text, sizeof text, "%d ready, %ld ms, %ld ms of processor time", n, waited, cpu);
+    check("poll on an idle socket sleeps its whole 300 ms", n == 0 && waited >= 280 && waited < 3000 && cpu < 100, text);
+    pthread_create(&t, 0, late_writer, 0);
+    check("poll on a socket wakes when another thread sends", poll(&pf, 1, 5000) == 1 && (pf.revents & 1), 0);
+    pthread_join(t, 0);
+    read(sv[0], b, 1);
+
+    // EPOLLONESHOT: one report, then nothing until EPOLL_CTL_MOD.
+    ev.events = 0x40000001u;  // EPOLLIN | EPOLLONESHOT
+    epoll_ctl(ep, 3, sv[0], &ev);
+    write(sv[1], "3", 1);
+    check("EPOLLONESHOT reports once", epoll_wait(ep, out, 4, 2000) == 1 && epoll_wait(ep, out, 4, 30) == 0, 0);
+    check("...and again after EPOLL_CTL_MOD", epoll_ctl(ep, 3, sv[0], &ev) == 0 && epoll_wait(ep, out, 4, 2000) == 1, 0);
+    close(sv[0]);
+    close(sv[1]);
+
+    // An eventfd, edge-triggered: every write is an event, read or not
+    // (Rust's mio wakes its loop this way and never reads).
+    const int efd = eventfd(0, 04000);
+    unsigned long count = 1;
+    ev.events = 0x80000001u;
+    ev.data = 9;
+    check("epoll_ctl ADD an eventfd, EPOLLIN|EPOLLET", efd >= 0 && epoll_ctl(ep, 1, efd, &ev) == 0, 0);
+    write(efd, &count, 8);
+    check("eventfd, edge-triggered: a write is one event", epoll_wait(ep, out, 4, 1000) == 1 && out[0].data == 9 &&
+              epoll_wait(ep, out, 4, 30) == 0, 0);
+    write(efd, &count, 8);
+    check("...and a second write, the first unread, is another", epoll_wait(ep, out, 4, 1000) == 1 &&
+              epoll_wait(ep, out, 4, 30) == 0, 0);
+    close(efd);
+    close(ep);
+}
+
+// The NDK's ALooper: a callback on a pipe, and a wake from another thread.
+void* ALooper_prepare(int);
+int ALooper_addFd(void*, int, int, int, int (*)(int, int, void*), void*);
+int ALooper_pollOnce(int, int*, int*, void**);
+void ALooper_wake(void*);
+static int g_looper_hits;
+static int on_pipe(int fd, int events, void* data) {
+    char c;
+    read(fd, &c, 1);
+    g_looper_hits += (events & 1) && data == (void*)7;
+    return 1;
+}
+static void* g_looper;
+static void* looper_waker(void* arg) {
+    (void)arg;
+    usleep(20000);
+    ALooper_wake(g_looper);
+    return 0;
+}
+static void test_looper(void) {
+    int p[2];
+    pipe(p);
+    g_looper = ALooper_prepare(0);
+    check("ALooper_prepare + addFd", g_looper && ALooper_addFd(g_looper, p[0], -2, 1, on_pipe, (void*)7) == 1, 0);
+    write(p[1], "z", 1);
+    check("pollOnce runs the descriptor's callback", ALooper_pollOnce(100, 0, 0, 0) == -2 && g_looper_hits == 1, 0);
+    check("pollOnce times out when idle", ALooper_pollOnce(10, 0, 0, 0) == -3, 0);
+    pthread_t t;
+    pthread_create(&t, 0, looper_waker, 0);
+    check("ALooper_wake from another thread ends a blocking pollOnce", ALooper_pollOnce(2000, 0, 0, 0) == -1, 0);
+    pthread_join(t, 0);
+    close(p[0]);
+    close(p[1]);
+}
+
+static void test_threads(void) {
+    pthread_key_create(&g_key, key_dtor);
+    pthread_t t[4];
+    for (long i = 0; i < 4; ++i) pthread_create(&t[i], 0, worker, (void*)(i + 1));
+    pthread_mutex_lock(&g_mu);
+    while (g_ready < 4) pthread_cond_wait(&g_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+    long sum = 0;
+    for (int i = 0; i < 4; ++i) {
+        void* r = 0;
+        pthread_join(t[i], &r);
+        sum += (long)r;
+    }
+    char b[96];
+    snprintf(b, sizeof b, "counter=%d results=%ld once=%d dtors=%d", g_counter, sum, g_once_runs, g_dtor_runs);
+    check("4 threads: mutex, condition, join, once, key destructors",
+          g_counter == 40000 && sum == 20 && g_once_runs == 1 && g_dtor_runs == 4, b);
+    check("trylock on a held mutex fails",
+          pthread_mutex_lock(&g_mu) == 0 && pthread_mutex_trylock(&g_mu) != 0 && pthread_mutex_unlock(&g_mu) == 0, 0);
+    check("pthread_self is stable", pthread_self() == pthread_self(), 0);
+}
+
+// ---- files --------------------------------------------------------------------------
+static void test_files(const char* dir) {
+    char sub[512], path[512], line[64];
+    snprintf(sub, sizeof sub, "%s/bionic_test_dir", dir);
+    mkdir(sub, 0755);
+    snprintf(path, sizeof path, "%s/file.txt", sub);
+    const int fd = open(path, 01 | 0100 | 01000, 0644);  // O_WRONLY | O_CREAT | O_TRUNC
+    check("open(O_CREAT)", fd >= 0, 0);
+    check("write", write(fd, "hello\n", 6) == 6, 0);
+    close(fd);
+    struct stat st;
+    check("stat size and regular file", stat(path, &st) == 0 && st.size == 6 && (st.mode & 0170000) == 0100000, 0);
+    const int rfd = open(path, 0);
+    char buf[8] = {0};
+    check("read back", rfd >= 0 && read(rfd, buf, 5) == 5 && strcmp(buf, "hello") == 0, buf);
+    check("lseek", lseek(rfd, 0, 2) == 6, 0);
+    close(rfd);
+    // posix_fallocate grows the file and keeps its contents and position;
+    // asking for less than its size changes nothing.
+    const int afd = open(path, 02);  // O_RDWR
+    check("posix_fallocate", afd >= 0 && lseek(afd, 2, 0) == 2 && posix_fallocate(afd, 0, 65536) == 0, 0);
+    check("posix_fallocate keeps the position", lseek(afd, 0, 1) == 2, 0);
+    check("posix_fallocate grows the file", stat(path, &st) == 0 && st.size == 65536, 0);
+    check("posix_fallocate below the size is a no-op", posix_fallocate(afd, 0, 10) == 0 && stat(path, &st) == 0 &&
+          st.size == 65536, 0);
+    check("fallocate(FALLOC_FL_PUNCH_HOLE) is EOPNOTSUPP", fallocate(afd, 3, 0, 4096) == -1 && *__errno() == 95, 0);
+    check("the contents stay", lseek(afd, 0, 0) == 0 && read(afd, buf, 5) == 5 && strcmp(buf, "hello") == 0, buf);
+    check("ftruncate back", ftruncate(afd, 6) == 0, 0);
+    close(afd);
+    FILE* f = fopen(path, "a");
+    fprintf(f, "%s %d\n", "line", 2);
+    fclose(f);
+    f = fopen(path, "r");
+    fgets(line, sizeof line, f);
+    fgets(line, sizeof line, f);
+    fclose(f);
+    check_str("fopen/fprintf/fgets", line, "line 2\n");
+    int found = 0;
+    DIR* d = opendir(sub);
+    for (struct dirent* e; d && (e = readdir(d));) found |= strcmp(e->d_name, "file.txt") == 0 && e->d_type == 8;
+    if (d) closedir(d);
+    check("opendir/readdir", found, 0);
+    check("open a missing file sets ENOENT", open("Z:/no/such/file", 0) < 0 && *__errno() == 2, 0);
+    unlink(path);
+    rmdir(sub);
+    check("unlink + rmdir", stat(sub, &st) != 0, 0);
+    // Android's absolute paths land under the android root (the runner sets
+    // it to `dir`), and /dev/null is the null device.
+    mkdir("/data", 0755);
+    f = fopen("/data/mapped.txt", "w");
+    if (f) { fputs("mapped\n", f); fclose(f); }
+    snprintf(path, sizeof path, "%s/data/mapped.txt", dir);
+    line[0] = 0;
+    f = fopen(path, "r");
+    if (f) { fgets(line, sizeof line, f); fclose(f); }
+    check_str("/data/... maps under the android root", line, "mapped\n");
+    unlink("/data/mapped.txt");
+    rmdir("/data");
+    const int nfd = open("/dev/null", 01);
+    check("/dev/null accepts writes", nfd >= 0 && write(nfd, "x", 1) == 1, 0);
+    if (nfd >= 0) close(nfd);
+    // The working directory is rooted, as POSIX code expects (it resolves any
+    // other answer against getcwd() again), and chdir takes it back.
+    char cwd[1024];
+    check("getcwd is rooted, with '/' separators",
+          getcwd(cwd, sizeof cwd) == cwd && cwd[0] == '/' && !strchr(cwd, '\\'), cwd);
+    check("chdir takes getcwd's answer", chdir(cwd) == 0, 0);
+    snprintf(path, sizeof path, "%s/cwd_probe.txt", cwd);
+    f = fopen(path, "w");
+    if (f) fclose(f);
+    check("a path under getcwd's answer opens", f != 0 && stat(path, &st) == 0, path);
+    unlink(path);
+    // An Android path stays one: Godot reads its data directory back this way.
+    char back[1024];
+    mkdir("/data", 0700);
+    mkdir("/data/cwd", 0700);
+    check("chdir to an Android path", chdir("/data/./cwd/") == 0, 0);
+    check_str("getcwd is the Android path", getcwd(back, sizeof back), "/data/cwd");
+    check("chdir to ..", chdir("..") == 0, 0);
+    check_str("getcwd follows a relative chdir", getcwd(back, sizeof back), "/data");
+    check("chdir to the first directory", chdir(cwd) == 0, 0);
+    check_str("getcwd is the first directory again", getcwd(back, sizeof back), cwd);
+    rmdir("/data/cwd");
+    rmdir("/data");
+}
+
+// ---- zlib (libz.so) ---------------------------------------------------------------
+// Android's z_stream: uLong is 64 bits (LP64), so it is 112 bytes where Windows
+// zlib's is 88 (see src/bionic/zlib.cpp). The constants are zlib.h's: Z_OK 0,
+// Z_STREAM_END 1, Z_STREAM_ERROR -2, Z_DATA_ERROR -3, Z_BUF_ERROR -5,
+// Z_VERSION_ERROR -6; Z_NO_FLUSH 0, Z_FINISH 4; Z_DEFLATED 8.
+typedef struct {
+    const unsigned char* next_in;
+    unsigned avail_in;
+    unsigned long total_in;
+    unsigned char* next_out;
+    unsigned avail_out;
+    unsigned long total_out;
+    const char* msg;
+    void* state;
+    void* (*zalloc)(void*, unsigned, unsigned);
+    void (*zfree)(void*, void*);
+    void* opaque;
+    int data_type;
+    unsigned long adler;
+    unsigned long reserved;
+} z_stream;
+const char* zlibVersion(void);
+unsigned long zlibCompileFlags(void);
+int deflateInit2_(z_stream*, int, int, int, int, int, const char*, int);
+int deflate(z_stream*, int);
+int deflateEnd(z_stream*);
+int inflateInit2_(z_stream*, int, const char*, int);
+int inflate(z_stream*, int);
+int inflateCopy(z_stream*, z_stream*);
+int inflateEnd(z_stream*);
+unsigned long crc32(unsigned long, const unsigned char*, unsigned);
+unsigned long adler32(unsigned long, const unsigned char*, unsigned);
+unsigned long crc32_combine(unsigned long, unsigned long, long);
+unsigned long adler32_combine(unsigned long, unsigned long, long);
+unsigned long compressBound(unsigned long);
+int compress2(unsigned char*, unsigned long*, const unsigned char*, unsigned long, int);
+int uncompress(unsigned char*, unsigned long*, const unsigned char*, unsigned long);
+// gzFile's public part, which zlib.h's gzgetc() macro reads in place.
+struct gzFile_s { unsigned have; unsigned char* next; long pos; };
+typedef struct gzFile_s* gzFile;
+#define GZGETC(g) ((g)->have ? ((g)->have--, (g)->pos++, *((g)->next)++) : gzgetc(g))
+gzFile gzopen(const char*, const char*);
+int gzwrite(gzFile, const void*, unsigned);
+int gzprintf(gzFile, const char*, ...);
+int gzread(gzFile, void*, unsigned);
+int gzgetc(gzFile);
+long gztell(gzFile);
+int gzclose(gzFile);
+
+static int g_z_allocs, g_z_frees;
+static void* z_alloc(void* opaque, unsigned items, unsigned size) {
+    if (opaque == &g_z_allocs) ++g_z_allocs;
+    return malloc((size_t)items * size);
+}
+static void z_free(void* opaque, void* p) {
+    if (opaque == &g_z_allocs) ++g_z_frees;
+    free(p);
+}
+
+// Wide-character stdio, as Bionic has it (libc/upstream-openbsd/lib/libc/stdio/vswprintf.c,
+// fgetwc.c, ungetwc.c): 32-bit characters, UTF-8 in the stream.
+int swprintf(wchar_t*, size_t, const wchar_t*, ...);
+unsigned int fgetwc(FILE*);
+unsigned int getwc(FILE*);
+unsigned int ungetwc(unsigned int, FILE*);
+void flockfile(FILE*);
+void funlockfile(FILE*);
+
+static int wide_is(const wchar_t* got, const wchar_t* want) {
+    while (*got && *got == *want) ++got, ++want;
+    return *got == *want;
+}
+
+static void test_wide_stdio(const char* dir) {
+    static const wchar_t fmt[] = {'%', 'd', ' ', '%', 's', ' ', '%', 'l', 's', 0};
+    static const wchar_t alef_b[] = {0x5d0, 'b', 0};
+    static const wchar_t want[] = {'4', '2', ' ', 'x', 'y', ' ', 0x5d0, 'b', 0};
+    wchar_t w[16];
+    int n = swprintf(w, 16, fmt, 42, "xy", alef_b);
+    check("swprintf %d %s %ls: the count is in wide characters", n == 8 && wide_is(w, want), 0);
+    static const wchar_t utf8_in[] = {'%', 's', 0};
+    static const wchar_t alef[] = {0x5d0, 0};
+    n = swprintf(w, 16, utf8_in, "\xd7\x90");
+    check("swprintf %s reads a multibyte string", n == 1 && wide_is(w, alef), 0);
+    w[2] = 'Q';
+    n = swprintf(w, 3, fmt, 42, "xy", alef_b);
+    check("swprintf that does not fit: -1, EOVERFLOW, cut and terminated",
+          n == -1 && *__errno() == 75 && w[0] == '4' && w[1] == '2' && w[2] == 0, 0);
+    n = swprintf(w, 0, fmt, 42, "xy", alef_b);
+    check("swprintf into no room: -1, EINVAL", n == -1 && *__errno() == 22, 0);
+    static const wchar_t empty[] = {0};
+    w[0] = 'Q';
+    check("swprintf of nothing: 0 and an empty string", swprintf(w, 16, empty) == 0 && w[0] == 0, 0);
+
+    char path[512];
+    snprintf(path, sizeof path, "%s/wide.txt", dir);
+    FILE* f = fopen(path, "w");
+    if (f) { fputs("a\xd7\x90\xf0\x9f\x98\x80z", f); fclose(f); }
+    f = fopen(path, "r");
+    check("wide.txt opens", f != 0, 0);
+    if (!f) return;
+    check("fgetwc: one byte", fgetwc(f) == 'a', 0);
+    check("getwc: two bytes of UTF-8", getwc(f) == 0x5d0, 0);
+    check("ungetwc puts a two-byte character back", ungetwc(0x5d0, f) == 0x5d0 && fgetwc(f) == 0x5d0, 0);
+    check("fgetwc: four bytes of UTF-8", fgetwc(f) == 0x1f600, 0);
+    check("fgetwc: the last character, then WEOF", fgetwc(f) == 'z' && fgetwc(f) == 0xffffffffu, 0);
+    check("ungetwc of WEOF is WEOF", ungetwc(0xffffffffu, f) == 0xffffffffu, 0);
+    fclose(f);
+    f = fopen(path, "w");
+    if (f) { fputs("\xff" "a", f); fclose(f); }
+    f = fopen(path, "r");
+    if (f) {
+        check("fgetwc of a byte that is not UTF-8: WEOF, EILSEQ", fgetwc(f) == 0xffffffffu && *__errno() == 84, 0);
+        fclose(f);
+    }
+    f = fopen(path, "w");
+    if (f) {
+        flockfile(f);
+        flockfile(f);  // the owner may lock again
+        const int wrote = fputs("locked", f);
+        funlockfile(f);
+        funlockfile(f);
+        check("flockfile twice, a write under it, funlockfile twice", wrote >= 0, 0);
+        fclose(f);
+    }
+}
+
+// lfind, lsearch, wcscasecmp, setlogmask, setlinebuf: as Bionic's sources have them.
+void* lfind(const void*, const void*, size_t*, size_t, int (*)(const void*, const void*));
+void* lsearch(const void*, void*, size_t*, size_t, int (*)(const void*, const void*));
+int wcscasecmp(const wchar_t*, const wchar_t*);
+int wcsncasecmp(const wchar_t*, const wchar_t*, size_t);
+int setlogmask(int);
+int setlinebuf(FILE*);
+
+static int int_differs(const void* a, const void* b) { return *(const int*)a != *(const int*)b; }
+
+static void test_search_and_small_libc(const char* dir) {
+    int table[5] = {7, 3, 9, 0, 0};
+    size_t n = 3;
+    int key = 9;
+    check("lfind finds the element", lfind(&key, table, &n, sizeof(int), int_differs) == &table[2] && n == 3, 0);
+    key = 4;
+    check("lfind of a missing key is NULL", lfind(&key, table, &n, sizeof(int), int_differs) == 0 && n == 3, 0);
+    check("lsearch appends a missing key and counts it",
+          lsearch(&key, table, &n, sizeof(int), int_differs) == &table[3] && n == 4 && table[3] == 4, 0);
+    check("lsearch of a key that is there adds nothing",
+          lsearch(&key, table, &n, sizeof(int), int_differs) == &table[3] && n == 4, 0);
+
+    static const wchar_t upper[] = {'A', 'b', 'C', 0};
+    static const wchar_t lower[] = {'a', 'B', 'c', 0};
+    static const wchar_t other[] = {'a', 'b', 'd', 0};
+    check("wcscasecmp ignores case", wcscasecmp(upper, lower) == 0, 0);
+    check("wcscasecmp orders by the lowered characters", wcscasecmp(upper, other) < 0 && wcscasecmp(other, upper) > 0, 0);
+    check("wcsncasecmp stops at n", wcsncasecmp(upper, other, 2) == 0 && wcsncasecmp(upper, other, 0) == 0, 0);
+
+    check("setlogmask starts at 0xff and 0 only asks", setlogmask(0) == 0xff && setlogmask(0) == 0xff, 0);
+    check("setlogmask returns the old mask", setlogmask(0x3f) == 0xff && setlogmask(0xff) == 0x3f, 0);
+
+    char path[512];
+    snprintf(path, sizeof path, "%s/linebuf.txt", dir);
+    FILE* f = fopen(path, "w");
+    if (f) {
+        check("setlinebuf succeeds", setlinebuf(f) == 0, 0);
+        fputs("line\n", f);
+        FILE* r = fopen(path, "r");
+        char line[16] = {0};
+        if (r) { fgets(line, sizeof line, r); fclose(r); }
+        check_str("a line-buffered stream's line is out at its end", line, "line\n");
+        fclose(f);
+    }
+}
+
+// Users and groups, as Bionic's grp_pwd.cpp answers them (and its tests/grp_pwd_test.cpp expects).
+struct passwd { char* pw_name; char* pw_passwd; unsigned pw_uid; unsigned pw_gid; char* pw_gecos; char* pw_dir; char* pw_shell; };
+struct group { char* gr_name; char* gr_passwd; unsigned gr_gid; char** gr_mem; };
+struct passwd* getpwnam(const char*);
+struct passwd* getpwuid(unsigned);
+int getpwnam_r(const char*, struct passwd*, char*, size_t, struct passwd**);
+int getpwuid_r(unsigned, struct passwd*, char*, size_t, struct passwd**);
+struct group* getgrnam(const char*);
+struct group* getgrgid(unsigned);
+int getgrnam_r(const char*, struct group*, char*, size_t, struct group**);
+int getgrouplist(const char*, unsigned, unsigned*, int*);
+
+static int pw_is(const struct passwd* p, const char* name, unsigned uid, const char* dir) {
+    return p && !strcmp(p->pw_name, name) && p->pw_uid == uid && p->pw_gid == uid && !strcmp(p->pw_dir, dir) &&
+           !strcmp(p->pw_shell, "/bin/sh") && p->pw_passwd == 0 && p->pw_gecos == 0;
+}
+
+struct passwd* getpwent(void);
+void setpwent(void);
+void endpwent(void);
+
+static void test_users_and_groups(void) {
+    check("getpwuid(0) is root, at home in /", pw_is(getpwuid(0), "root", 0, "/"), 0);
+    check("getpwnam(system) is uid 1000", pw_is(getpwnam("system"), "system", 1000, "/"), 0);
+    check("getpwnam(mediacodec) keeps its old spelling", pw_is(getpwnam("mediacodec"), "mediacodec", 1046, "/"), 0);
+    check("getpwuid(10123) is u0_a123, at home in /data", pw_is(getpwuid(10123), "u0_a123", 10123, "/data"), 0);
+    check("getpwnam(u0_a0) is uid 10000", pw_is(getpwnam("u0_a0"), "u0_a0", 10000, "/data"), 0);
+    check("getpwnam(u1_a5) is a second user's app", pw_is(getpwnam("u1_a5"), "u1_a5", 110005, "/data"), 0);
+    check("getpwnam(u0_i1) is an isolated process", pw_is(getpwnam("u0_i1"), "u0_i1", 90001, "/data"), 0);
+    check("getpwnam(u1_system) is the second user's system", pw_is(getpwnam("u1_system"), "u1_system", 101000, "/"), 0);
+    *__errno() = 0;
+    check("getpwnam(u1_root): no such user, ENOENT", getpwnam("u1_root") == 0 && *__errno() == 2, 0);
+    *__errno() = 0;
+    check("getpwnam of an unknown name: NULL, ENOENT", getpwnam("nosuchuser") == 0 && *__errno() == 2, 0);
+    *__errno() = 0;
+    check("getpwuid of a group-only id: NULL, ENOENT", getpwuid(20005) == 0 && *__errno() == 2, 0);
+
+    struct passwd pw;
+    struct passwd* found = &pw;
+    char small[64], buf[256];
+    *__errno() = 7;
+    check("getpwnam_r into a small buffer: ERANGE, no result, errno kept",
+          getpwnam_r("root", &pw, small, sizeof small, &found) == 34 && found == 0 && *__errno() == 7, 0);
+    check("getpwnam_r(u0_a7)", getpwnam_r("u0_a7", &pw, buf, sizeof buf, &found) == 0 && found == &pw &&
+                                   pw_is(&pw, "u0_a7", 10007, "/data"), 0);
+    check("getpwuid_r(1000)", getpwuid_r(1000, &pw, buf, sizeof buf, &found) == 0 && found == &pw &&
+                                  pw_is(&pw, "system", 1000, "/"), 0);
+    check("getpwnam_r of an unknown name: ENOENT, no result",
+          getpwnam_r("nosuchuser", &pw, buf, sizeof buf, &found) == 2 && found == 0, 0);
+
+    struct group* g = getgrnam("inet");
+    check("getgrnam(inet) is gid 3003, its one member itself",
+          g && g->gr_gid == 3003 && !strcmp(g->gr_name, "inet") && g->gr_mem && g->gr_mem[0] == g->gr_name &&
+              g->gr_mem[1] == 0, 0);
+    g = getgrnam("u0_a5_cache");
+    check("getgrnam(u0_a5_cache) is the app's cache group", g && g->gr_gid == 20005, 0);
+    g = getgrnam("all_a5");
+    check("getgrnam(all_a5) is the shared group", g && g->gr_gid == 50005, 0);
+    g = getgrgid(50005);
+    check("getgrgid(50005) is all_a5", g && !strcmp(g->gr_name, "all_a5"), 0);
+    g = getgrgid(140007);
+    check("getgrgid(140007) is u1_a7_ext_cache", g && !strcmp(g->gr_name, "u1_a7_ext_cache"), 0);
+    *__errno() = 0;
+    check("getgrnam(u0_a5_cache) is no user: getpwnam is NULL", getpwnam("u0_a5_cache") == 0 && *__errno() == 2, 0);
+    struct group gr;
+    struct group* gfound = &gr;
+    check("getgrnam_r(system)", getgrnam_r("system", &gr, buf, sizeof buf, &gfound) == 0 && gfound == &gr &&
+                                    gr.gr_gid == 1000, 0);
+    unsigned groups[2] = {0, 0};
+    int n = 2;
+    check("getgrouplist: the one group passed in", getgrouplist("u0_a7", 10007, groups, &n) == 1 && n == 1 &&
+                                                       groups[0] == 10007, 0);
+    n = 0;
+    check("getgrouplist with no room: -1 and the count needed", getgrouplist("u0_a7", 10007, groups, &n) == -1 && n == 1, 0);
+}
+
+// Services, protocols, networks and the mount table, as Bionic has them (libc/dns/net/getservent.c,
+// libc/bionic/netdb.cpp, libc/bionic/mntent.cpp).
+struct servent { char* s_name; char** s_aliases; int s_port; char* s_proto; };
+struct mntent { char* mnt_fsname; char* mnt_dir; char* mnt_type; char* mnt_opts; int mnt_freq; int mnt_passno; };
+struct servent* getservbyname(const char*, const char*);
+struct servent* getservbyport(int, const char*);
+struct servent* getservent(void);
+void endservent(void);
+void* getprotobyname(const char*);
+void* getprotobynumber(int);
+void* getnetbyname(const char*);
+FILE* setmntent(const char*, const char*);
+struct mntent* getmntent(FILE*);
+int endmntent(FILE*);
+char* hasmntopt(const struct mntent*, const char*);
+
+static int be16(int port) { return ((port & 0xff) << 8) | ((port >> 8) & 0xff); }
+
+// The names #388 added: a stack read back, the user walk, the hosts file, a path's limits, the process's
+// limits, the character classes past Latin-1.
+int backtrace(void**, int);
+char** backtrace_symbols(void* const*, int);
+long pathconf(const char*, int);
+int gethostname(char*, size_t);
+struct rlimit_g { unsigned long cur, max; };
+int setrlimit(int, const void*);
+int iswlower(unsigned);
+int iswupper(unsigned);
+unsigned towupper(unsigned);
+struct hostent_n { char* name; char** aliases; int addrtype, length; char** addrs; };
+struct hostent_n* gethostbyaddr(const void*, unsigned, int);
+static __attribute__((noinline)) int backtrace_below(void** frames, int size) {
+    const int n = backtrace(frames, size);
+    __asm__ volatile("");
+    return n;
+}
+static void test_bionic_names(void) {
+    void* frames[32];
+    const int n = backtrace_below(frames, 32);
+    int here = 0;
+    for (int i = 0; i < n; i++) {
+        const char* at = (const char*)frames[i];
+        here |= at > (const char*)test_bionic_names && at < (const char*)test_bionic_names + 4096;
+    }
+    check("backtrace finds the caller's caller", n >= 2 && here, 0);
+    char** names = backtrace_symbols(frames, n);
+    check("backtrace_symbols names the library", names && strstr(names[0], ".so"), names ? names[0] : 0);
+    free(names);
+
+    setpwent();
+    const struct passwd* first = getpwent();
+    check("getpwent starts at root", first && !strcmp(first->pw_name, "root") && getpwent(), 0);
+    endpwent();
+
+    const unsigned char loopback[4] = {127, 0, 0, 1};
+    const struct hostent_n* he = gethostbyaddr(loopback, 4, 2);
+    check("gethostbyaddr(127.0.0.1) is localhost", he && !strcmp(he->name, "localhost") && he->length == 4, 0);
+    char host[65];
+    check("gethostname is localhost, never the PC's name", gethostname(host, sizeof host) == 0 &&
+                                                               !strcmp(host, "localhost"), host);
+    check("gethostname into a short buffer: ENAMETOOLONG", gethostname(host, 4) == -1 && *__errno() == 36, 0);
+
+    check("pathconf: _PC_NAME_MAX, _PC_PATH_MAX, _PC_PIPE_BUF",
+          pathconf("/", 4) == 255 && pathconf("/", 5) == 4096 && pathconf("/", 6) == 4096, 0);
+    check("pathconf of no path: ENOENT", pathconf("/no/such/path", 4) == -1 && *__errno() == 2, 0);
+
+    struct rlimit_g was, now;
+    const struct rlimit_g half = {1024, 8192};
+    check("setrlimit is read back", getrlimit(7, &was) == 0 && setrlimit(7, &half) == 0 && getrlimit(7, &now) == 0 &&
+                                        now.cur == 1024 && setrlimit(7, &was) == 0, 0);
+    check("setrlimit does not raise the hard limit",
+          setrlimit(7, &(struct rlimit_g){1024, was.max + 1}) == -1 && *__errno() == 1, 0);
+
+    // Greek delta and Cyrillic ya; Hebrew alef has no case.
+    check("iswlower, iswupper and towupper past Latin-1",
+          iswlower(0x3b4) && iswupper(0x394) && towupper(0x44f) == 0x42f && !iswupper(0x5d0) && !iswlower(0x5d0), 0);
+}
+
+// The calendar on Bionic's tzcode and Android's zone file.
+struct tm_g { int sec, min, hour, mday, mon, year, wday, yday, isdst; long gmtoff; const char* zone; };
+struct tm_g* localtime_r(const long*, struct tm_g*);
+struct tm_g* gmtime_r(const long*, struct tm_g*);
+long mktime(void*);
+unsigned long strftime(char*, unsigned long, const char*, const void*);
+int unsetenv(const char*);
+void tzset(void);
+extern char* tzname[2];
+extern long timezone;
+static void test_time_zones(void) {
+    struct tm_g t;
+    const long before = -86400;
+    check("gmtime_r before 1970", gmtime_r(&before, &t) && t.year == 69 && t.mon == 11 && t.mday == 31, 0);
+    setenv("TZ", "Asia/Jerusalem", 1);
+    const long summer = 1719835200, winter = 1704110400;  // 1 July and 1 January 2024, 12:00 UTC
+    check("TZ=Asia/Jerusalem in summer is IDT, +3", localtime_r(&summer, &t) && t.hour == 15 && t.isdst == 1 &&
+                                                         t.gmtoff == 10800 && !strcmp(t.zone, "IDT"), t.zone);
+    check("and in winter IST, +2", localtime_r(&winter, &t) && t.hour == 14 && t.isdst == 0 && t.gmtoff == 7200 &&
+                                       !strcmp(t.zone, "IST"), t.zone);
+    check("mktime reads it back", mktime(&t) == winter, 0);
+    char text[64];
+    strftime(text, sizeof text, "%F %T %Z %z %s", &t);
+    check("strftime %Z, %z and %s", !strcmp(text, "2024-01-01 14:00:00 IST +0200 1704110400"), text);
+    tzset();
+    check("tzname and timezone",
+          !strcmp(tzname[0], "IST") && !strcmp(tzname[1], "IDT") && timezone == -7200, tzname[0]);
+    unsetenv("TZ");
+    char zone[92];
+    check("persist.sys.timezone names the device's zone",
+          __system_property_get("persist.sys.timezone", zone) > 2, zone);
+    check("with no TZ, localtime has a zone", localtime_r(&summer, &t) && t.zone && *t.zone, t.zone);
+    char head[7] = "";
+    const int fd = open("/apex/com.android.tzdata/etc/tz/tzdata", 0);
+    check("the zone file opens by its Android path",
+          fd >= 0 && read(fd, head, 6) == 6 && !strcmp(head, "tzdata"), head);
+    close(fd);
+}
+
+static void test_net_databases_and_mounts(const char* dir) {
+    struct servent* sv = getservbyname("ssh", "tcp");
+    check("getservbyname(ssh, tcp) is port 22, in network order",
+          sv && sv->s_port == be16(22) && !strcmp(sv->s_proto, "tcp") && !strcmp(sv->s_name, "ssh"), 0);
+    sv = getservbyname("smtp", 0);
+    check("getservbyname(smtp) has its alias mail",
+          sv && sv->s_port == be16(25) && sv->s_aliases[0] && !strcmp(sv->s_aliases[0], "mail") && sv->s_aliases[1] == 0, 0);
+    sv = getservbyport(be16(53), "udp");
+    check("getservbyport(53, udp) is domain", sv && !strcmp(sv->s_name, "domain") && !strcmp(sv->s_proto, "udp"), 0);
+    check("getservbyname of an unknown service is NULL", getservbyname("nosuchservice", 0) == 0, 0);
+    check("getservbyname(ssh, sctp) is NULL", getservbyname("ssh", "sctp") == 0, 0);
+    endservent();
+    sv = getservent();
+    check("getservent starts at tcpmux, port 1", sv && !strcmp(sv->s_name, "tcpmux") && sv->s_port == be16(1), 0);
+    sv = getservent();
+    check("getservent goes on to echo", sv && !strcmp(sv->s_name, "echo"), 0);
+    getservbyname("ssh", "tcp");  // a lookup does not move the walk
+    sv = getservent();
+    check("a lookup between two getservent calls does not move the walk", sv && !strcmp(sv->s_name, "echo") &&
+                                                                              !strcmp(sv->s_proto, "udp"), 0);
+    endservent();
+    check("Android has no protocols or networks database",
+          getprotobyname("tcp") == 0 && getprotobynumber(6) == 0 && getnetbyname("loopback") == 0, 0);
+
+    char path[512];
+    snprintf(path, sizeof path, "%s/mounts.txt", dir);
+    FILE* f = fopen(path, "w");
+    if (f) { fputs("proc /proc proc rw,nosuid,relatime 0 0\nnot an entry\n/dev/block/dm-5 /data ext4 ro,seclabel 1 2\n", f); fclose(f); }
+    f = setmntent(path, "r");
+    check("setmntent opens the table", f != 0, 0);
+    if (!f) return;
+    struct mntent* m = getmntent(f);
+    check("getmntent: the first entry's four names",
+          m && !strcmp(m->mnt_fsname, "proc") && !strcmp(m->mnt_dir, "/proc") && !strcmp(m->mnt_type, "proc") &&
+              !strcmp(m->mnt_opts, "rw,nosuid,relatime") && m->mnt_freq == 0 && m->mnt_passno == 0, 0);
+    check("hasmntopt finds a whole option, not a part of one",
+          m && hasmntopt(m, "nosuid") == m->mnt_opts + 3 && hasmntopt(m, "suid") == 0 && hasmntopt(m, "rw") == m->mnt_opts, 0);
+    m = getmntent(f);
+    check("getmntent skips a line that is no entry and reads the numbers",
+          m && !strcmp(m->mnt_dir, "/data") && !strcmp(m->mnt_type, "ext4") && m->mnt_freq == 1 && m->mnt_passno == 2, 0);
+    check("getmntent at the end is NULL", getmntent(f) == 0, 0);
+    check("endmntent is always 1", endmntent(f) == 1 && endmntent(0) == 1, 0);
+}
+
+static void test_zlib(const char* dir) {
+    static const unsigned char nine[] = "123456789";
+    check("crc32(\"123456789\") is CBF43926", crc32(0, nine, 9) == 0xcbf43926UL, 0);
+    check("adler32(\"123456789\") is 091E01DE", adler32(1, nine, 9) == 0x091e01deUL, 0);
+    check("crc32_combine and adler32_combine (64-bit z_off_t)",
+          crc32_combine(crc32(0, nine, 4), crc32(0, nine + 4, 5), 5) == 0xcbf43926UL &&
+              adler32_combine(adler32(1, nine, 4), adler32(1, nine + 4, 5), 5) == 0x091e01deUL, 0);
+    check("zlibVersion is 1.x", zlibVersion()[0] == '1', zlibVersion());
+    const unsigned long flags = zlibCompileFlags();
+    check("zlibCompileFlags: 64-bit uLong and z_off_t", ((flags >> 2) & 3) == 2 && ((flags >> 6) & 3) == 2, 0);
+
+    enum { N = 256 * 1024 };
+    unsigned char* data = malloc(N);
+    unsigned char* packed = malloc(compressBound(N));
+    unsigned char* back = malloc(N);
+    unsigned char* back2 = malloc(N);
+    for (int i = 0; i < N; ++i) data[i] = (unsigned char)("Win.apk zlib "[i % 13] + (i / 4096) % 7);
+
+    // gzip, in 1000-byte output slices, through the guest's own allocator.
+    z_stream s;
+    memset(&s, 0, sizeof s);
+    s.zalloc = z_alloc;
+    s.zfree = z_free;
+    s.opaque = &g_z_allocs;
+    int r = deflateInit2_(&s, 9, 8, 15 + 16, 8, 0, "1.3.1", (int)sizeof s);
+    check("deflateInit2_ (gzip) with a 112-byte z_stream", r == 0 && s.state != 0, 0);
+    s.next_in = data;
+    s.avail_in = N;
+    s.next_out = packed;
+    while (r == 0 && s.next_out + 1000 <= packed + N) {
+        s.avail_out = 1000;
+        r = deflate(&s, 4);
+    }
+    const unsigned long packed_len = s.total_out;
+    check("deflate in slices ends with Z_STREAM_END",
+          r == 1 && s.total_in == N && packed_len == (unsigned long)(s.next_out - packed) && packed_len < N / 10, 0);
+    check("deflate's adler is the data's CRC-32 (gzip)", s.adler == crc32(0, data, N), 0);
+    r = deflateEnd(&s);
+    check("deflateEnd; the guest's zalloc/zfree got its opaque",
+          r == 0 && s.state == 0 && g_z_allocs > 0 && g_z_allocs == g_z_frees, 0);
+
+    // What Telegram's tgnet does with a gzip_packed reply: header auto-detect
+    // (15 + 32), one inflate(Z_NO_FLUSH) into a buffer that fits.
+    memset(&s, 0, sizeof s);
+    r = inflateInit2_(&s, 15 + 32, "1.2.13", (int)sizeof s);
+    s.next_in = packed;
+    s.avail_in = (unsigned)packed_len;
+    s.next_out = back;
+    s.avail_out = N;
+    if (r == 0) r = inflate(&s, 0);
+    check("inflateInit2_ + inflate: Z_STREAM_END and the data",
+          r == 1 && s.total_out == N && memcmp(back, data, N) == 0, 0);
+    check("inflate's totals and CRC-32", s.total_in == packed_len && s.adler == crc32(0, data, N), 0);
+    inflateEnd(&s);
+
+    // Many calls on one stream: 17 bytes in, 511 out at a time.
+    memset(&s, 0, sizeof s);
+    memset(back, 0, N);
+    r = inflateInit2_(&s, 15 + 16, "1.3", (int)sizeof s);
+    s.next_in = packed;
+    s.next_out = back;
+    while (r == 0) {
+        s.avail_in = (unsigned)(packed + packed_len - s.next_in);
+        if (s.avail_in > 17) s.avail_in = 17;
+        s.avail_out = (unsigned)(back + N - s.next_out);
+        if (s.avail_out > 511) s.avail_out = 511;
+        r = inflate(&s, 0);
+    }
+    check("inflate in 17/511-byte slices", r == 1 && s.total_out == N && memcmp(back, data, N) == 0, 0);
+    inflateEnd(&s);
+
+    // The totals are 64 bits: counters already past 4 GiB keep counting.
+    memset(&s, 0, sizeof s);
+    r = inflateInit2_(&s, 15 + 16, "1.3.1", (int)sizeof s);
+    s.total_in = 0x1fffffff0UL;
+    s.total_out = 0x2fffffff8UL;
+    s.next_in = packed;
+    s.avail_in = (unsigned)packed_len;
+    s.next_out = back;
+    s.avail_out = N;
+    if (r == 0) r = inflate(&s, 4);
+    check("total_in/total_out count past 4 GiB",
+          r == 1 && s.total_in == 0x1fffffff0UL + packed_len && s.total_out == 0x2fffffff8UL + N, 0);
+    inflateEnd(&s);
+
+    // inflateCopy halfway: both streams finish on their own, and the copy's
+    // state goes through the guest's allocator too.
+    g_z_allocs = g_z_frees = 0;
+    memset(&s, 0, sizeof s);
+    memset(back, 0, N);
+    s.zalloc = z_alloc;
+    s.zfree = z_free;
+    s.opaque = &g_z_allocs;
+    r = inflateInit2_(&s, 15 + 16, "1.3.1", (int)sizeof s);
+    s.next_in = packed;
+    s.avail_in = (unsigned)(packed_len / 2);
+    s.next_out = back;
+    s.avail_out = N;
+    if (r == 0) r = inflate(&s, 0);
+    z_stream t;
+    const int copied = r == 0 && inflateCopy(&t, &s) == 0;
+    const unsigned long half = s.total_out;
+    memcpy(back2, back, half);
+    t.next_out = back2 + half;
+    s.avail_in = t.avail_in = (unsigned)(packed_len - packed_len / 2);
+    const int rs = inflate(&s, 4), rt = copied ? inflate(&t, 4) : -99;
+    check("inflateCopy mid-stream; both copies finish",
+          copied && t.state != s.state && rs == 1 && rt == 1 && t.total_out == N && memcmp(back, data, N) == 0 &&
+              memcmp(back2, data, N) == 0, 0);
+    inflateEnd(&s);
+    if (copied) inflateEnd(&t);
+    check("the copy's allocations are freed too", g_z_allocs > 1 && g_z_allocs == g_z_frees, 0);
+
+    // Wrong stream size (Windows zlib's 88), corrupt input, an ended stream.
+    memset(&s, 0, sizeof s);
+    check("inflateInit2_ refuses an 88-byte z_stream", inflateInit2_(&s, 15, "1.3.1", 88) == -6, 0);
+    r = inflateInit2_(&s, 15, "1.3.1", (int)sizeof s);
+    s.next_in = data;
+    s.avail_in = 64;
+    s.next_out = back;
+    s.avail_out = N;
+    if (r == 0) r = inflate(&s, 0);
+    check("inflate of garbage: Z_DATA_ERROR with a message", r == -3 && s.msg != 0, s.msg);
+    inflateEnd(&s);
+    check("inflate on an ended stream: Z_STREAM_ERROR", inflate(&s, 0) == -2 && s.state == 0, 0);
+
+    // One-call forms, with 64-bit lengths.
+    unsigned long plen = compressBound(N), blen = N;
+    r = compress2(packed, &plen, data, N, 6);
+    memset(back, 0, N);
+    const int ru = uncompress(back, &blen, packed, plen);
+    check("compress2 + uncompress", r == 0 && ru == 0 && blen == N && plen < N / 10 && memcmp(back, data, N) == 0, 0);
+    blen = 100;
+    check("uncompress into a short buffer: Z_BUF_ERROR", uncompress(back, &blen, packed, plen) == -5 && blen == 100, 0);
+
+    // gzip files on an Android path, gzprintf with guest varargs, and the
+    // gzgetc() macro reading the host's gzFile.
+    gzFile f = gzopen("/zlib_test.gz", "wb");
+    const int w = f ? gzwrite(f, data, 5000) : 0;
+    const int p = f ? gzprintf(f, "|%d|%s|%.2f|", 42, "gz", 2.5) : 0;
+    const int c = f ? gzclose(f) : -1;
+    check("gzopen/gzwrite/gzprintf/gzclose", f && w == 5000 && p == 12 && c == 0, 0);
+    memset(back, 0, 6000);
+    f = gzopen("/zlib_test.gz", "rb");
+    const int c0 = f ? gzgetc(f) : -1;
+    const int c1 = f ? GZGETC(f) : -1;
+    const long at = f ? gztell(f) : -1;
+    const int n = f ? gzread(f, back + 2, 6000) : -1;
+    if (f) gzclose(f);
+    check("gzgetc, the gzgetc() macro and gztell", c0 == data[0] && c1 == data[1] && at == 2, 0);
+    check("gzread reads it back",
+          n == 5010 && memcmp(back + 2, data + 2, 4998) == 0 && memcmp(back + 5000, "|42|gz|2.50|", 12) == 0, 0);
+    char path[512];
+    snprintf(path, sizeof path, "%s/zlib_test.gz", dir);
+    struct stat st;
+    check("the .gz file is under the android root", stat(path, &st) == 0 && st.size > 0 && st.size < 5000, 0);
+    unlink("/zlib_test.gz");
+    free(data);
+    free(packed);
+    free(back);
+    free(back2);
+}
+
+// ---- rand48, statfs, getopt ---------------------------------------------------------
+long lrand48(void);
+long mrand48(void);
+double drand48(void);
+void srand48(long);
+long nrand48(unsigned short[3]);
+long jrand48(unsigned short[3]);
+unsigned short* seed48(unsigned short[3]);
+// Bionic's struct statfs on x86_64 (the kernel's: 64-bit fields, f_fsid two ints).
+struct statfs { unsigned long f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree; int f_fsid[2];
+                unsigned long f_namelen, f_frsize, f_flags, f_spare[4]; };
+int statfs(const char*, struct statfs*);
+int fstatfs(int, struct statfs*);
+struct option { const char* name; int has_arg; int* flag; int val; };
+int getopt(int, char* const*, const char*);
+int getopt_long(int, char* const*, const char*, const struct option*, int*);
+extern char* optarg;
+extern int optind;
+
+static void test_rand48_statfs_getopt(const char* dir) {
+    // rand48 is fully specified by POSIX; glibc gives the same values.
+    srand48(12345);
+    const long l1 = lrand48(), l2 = lrand48(), m3 = mrand48();
+    const double d4 = drand48();
+    check("srand48, then lrand48/mrand48/drand48",
+          l1 == 483889296 && l2 == 1973930609 && m3 == 888376418 && d4 > 0.72477972027 && d4 < 0.72477972028, 0);
+    srand48(7);
+    mrand48();
+    check("mrand48 is signed 32-bit", mrand48() == -1365648288L, 0);
+    unsigned short xs[3] = {0x1111, 0x2222, 0x3333};
+    const long n = nrand48(xs), j = jrand48(xs);
+    check("nrand48/jrand48 step the caller's state", n == 175951553 && j == 1299530545, 0);
+    unsigned short seed[3] = {0x330e, 12345, 0};  // what srand48(12345) sets
+    check("seed48 returns the previous state and sets the new one", seed48(seed) != 0 && lrand48() == 483889296, 0);
+
+    struct statfs sd, sf;
+    char path[512];
+    snprintf(path, sizeof path, "%s/statfs_probe.txt", dir);
+    const int fd = open(path, 01 | 0100 | 01000, 0644);  // O_WRONLY | O_CREAT | O_TRUNC
+    check("statfs on a directory: ext4's magic, 4 KiB blocks, sane counts",
+          statfs(dir, &sd) == 0 && sd.f_type == 0xef53 && sd.f_bsize == 4096 && sd.f_frsize == 4096 &&
+              sd.f_blocks > 0 && sd.f_bavail <= sd.f_bfree && sd.f_bfree <= sd.f_blocks && sd.f_namelen == 255, 0);
+    check("statfs on a file, and fstatfs, see the same filesystem",
+          fd >= 0 && statfs(path, &sf) == 0 && sf.f_blocks == sd.f_blocks && fstatfs(fd, &sf) == 0 &&
+              sf.f_blocks == sd.f_blocks, 0);
+    if (fd >= 0) close(fd);
+    unlink(path);
+    *__errno() = 0;
+    check("statfs of a missing path: ENOENT", statfs("/no/such/dir", &sd) == -1 && *__errno() == 2, 0);
+
+    char* args[] = {"prog", "-a", "-b", "val", "--long=x", "rest", 0};
+    static const struct option longs[] = {{"long", 1, 0, 'L'}, {0, 0, 0, 0}};
+    char seen[64] = {0};
+    int k = 0;
+    for (int c; (c = getopt_long(6, args, "ab:", longs, 0)) != -1 && k < 40;) {
+        seen[k++] = (char)c;
+        if ((c == 'b' || c == 'L') && optarg) {
+            seen[k++] = '=';
+            for (const char* q = optarg; *q && k < 50; ++q) seen[k++] = *q;
+        }
+        seen[k++] = ' ';
+    }
+    check_str("getopt_long and optarg", seen, "a b=val L=x ");
+    check("optind stops at the first operand", optind == 5, 0);
+    optind = 1;
+    char* again[] = {"prog", "-b", "v", 0};
+    check("optind = 1 restarts getopt", getopt(3, again, "ab:") == 'b' && strcmp(optarg, "v") == 0 && optind == 3, 0);
+}
+
+// ---- the rest -------------------------------------------------------------------------
+static void test_misc(void) {
+    struct timespec a, b2;
+    clock_gettime(1, &a);
+    struct timespec ten_ms = {0, 10000000};
+    nanosleep(&ten_ms, 0);
+    clock_gettime(1, &b2);
+    const long ns = (b2.tv_sec - a.tv_sec) * 1000000000L + (b2.tv_nsec - a.tv_nsec);
+    check("CLOCK_MONOTONIC advances across nanosleep(10 ms)", ns >= 9000000 && ns < 500000000, 0);
+    clock_gettime(0, &a);
+    check("CLOCK_REALTIME is after 2020", a.tv_sec > 1577836800L, 0);
+    check("difftime returns the difference as a double", difftime(1700000100L, 1700000000L) == 100.0, 0);
+    unsigned char entropy[64] = {0};
+    int nonzero = 0;
+    const int got_entropy = getentropy(entropy, sizeof entropy) == 0;
+    for (int i = 0; i < 64; ++i) nonzero |= entropy[i];
+    check("getentropy fills the buffer", got_entropy && nonzero, 0);
+    check("getentropy refuses more than 256 bytes with EIO",
+          getentropy(entropy, 257) == -1 && *__errno() == 5, 0);
+    char v[92];
+    check("__system_property_get", __system_property_get("ro.product.cpu.abi", v) > 0 && strcmp(v, "x86_64") == 0, v);
+    setenv("WINAPK_TEST", "yes", 1);
+    check("setenv/getenv", getenv("WINAPK_TEST") && strcmp(getenv("WINAPK_TEST"), "yes") == 0, 0);
+    static char put[] = "WINAPK_PUT=one=two";
+    check("putenv sets a variable; the value starts after the first '='",
+          putenv(put) == 0 && getenv("WINAPK_PUT") && strcmp(getenv("WINAPK_PUT"), "one=two") == 0, 0);
+    static char bare[] = "WINAPK_BARE";
+    check("putenv refuses a string without '=' with EINVAL", putenv(bare) == -1 && *__errno() == 22, 0);
+    char* m = mmap(0, 65536, 3, 0x22, -1, 0);  // PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS
+    check("mmap anonymous is zeroed and writable", m != (char*)-1 && m[100] == 0 && (m[100] = 7) == 7, 0);
+    munmap(m, 65536);
+    // An allocator-style reservation: 8 GiB of PROT_NONE, then one piece
+    // opened with mprotect.
+    char* big = mmap(0, 1UL << 33, 0, 0x22, -1, 0);
+    int opened = big != (char*)-1 && mprotect(big + (1UL << 32), 65536, 3) == 0;
+    if (opened) big[(1UL << 32) + 10] = 5;
+    check("mmap reserves 8 GiB with PROT_NONE; mprotect commits a piece", opened && big[(1UL << 32) + 10] == 5, 0);
+    // The Dart VM's heap: pieces of the reservation mapped in place with
+    // MAP_FIXED, read-write and back to PROT_NONE; each mapping is fresh zeros.
+    char* page = big != (char*)-1 ? big + (1UL << 33) - (1UL << 19) : (char*)-1;
+    char* rw = page != (char*)-1 ? mmap(page, 1UL << 19, 3, 0x32, -1, 0) : (char*)-1;  // MAP_FIXED
+    int in_place = rw == page;
+    if (in_place) rw[4096] = 9;
+    in_place = in_place && rw[4096] == 9 && mmap(page, 1UL << 19, 0, 0x4032, -1, 0) == page &&  // PROT_NONE
+               mmap(page, 1UL << 19, 3, 0x32, -1, 0) == page && page[4096] == 0;
+    check("mmap MAP_FIXED inside a PROT_NONE reservation maps there, zeroed", in_place, 0);
+    if (big != (char*)-1) munmap(big, 1UL << 33);
+    int found = 0;
+    for (char** e = environ; e && *e; ++e) found |= strcmp(*e, "WINAPK_TEST=yes") == 0;
+    check("environ lists the guest environment", found, 0);
+    check("sysconf(_SC_PAGESIZE)", sysconf(0x27) == 4096, 0);
+    check("sysconf(_SC_PAGE_SIZE), another name for it", sysconf(0x28) == 4096, 0);
+    check("sysconf: _SC_OPEN_MAX and _SC_IOV_MAX", sysconf(0x0b) == 8192 && sysconf(0x26) == 1024, 0);
+}
+
+// What the signal calls set must read back (crash reporters chain to the
+// handler they replace), and libgen, fnmatch and mkstemp. Delivery is
+// test_signal_delivery below. See src/bionic/signal.cpp.
+struct guest_sigaction {  // Bionic LP64: sa_flags first (bits/signal_types.h)
+    int flags, pad;
+    void* handler;
+    unsigned long mask;
+    void* restorer;
+};
+struct guest_stack {
+    void* sp;
+    int flags;
+    unsigned long size;
+};
+int sigemptyset(unsigned long*);
+int sigaddset(unsigned long*, int);
+int sigismember(const unsigned long*, int);
+int sigaction(int, const struct guest_sigaction*, struct guest_sigaction*);
+int sigaltstack(const struct guest_stack*, struct guest_stack*);
+int sigprocmask(int, const unsigned long*, unsigned long*);
+static const unsigned long kTimerSignal = 1UL << 31;  // 32, which Bionic's sigprocmask keeps blocked
+int timer_create(int, void*, void**);
+char* dirname(const char*);
+char* basename(const char*);
+int fnmatch(const char*, const char*, int);
+int mkstemp(char*);
+static void on_signal(int sig) { (void)sig; }
+
+static void test_signals_and_paths(const char* dir) {
+    unsigned long set;
+    check("sigemptyset/sigaddset/sigismember",
+          sigemptyset(&set) == 0 && sigaddset(&set, 11) == 0 && sigismember(&set, 11) == 1 &&
+              sigismember(&set, 6) == 0 && set == (1UL << 10),
+          0);
+    struct guest_sigaction act = {0x08000000, 0, (void*)on_signal, 0, 0}, old;
+    memset(&old, 0x55, sizeof old);
+    int first = sigaction(11, &act, &old);
+    check("sigaction reports SIG_DFL first, all of it zeroed", first == 0 && old.handler == 0 && old.flags == 0, 0);
+    struct guest_sigaction back;
+    check("sigaction reports the handler set before",
+          sigaction(11, 0, &back) == 0 && back.handler == (void*)on_signal && back.flags == 0x08000000, 0);
+    sigaction(11, &old, 0);  // back to SIG_DFL: a real fault must reach the crash path, not on_signal
+    struct guest_stack ss;
+    memset(&ss, 0x55, sizeof ss);
+    check("sigaltstack reports SS_DISABLE before one is set", sigaltstack(0, &ss) == 0 && ss.flags == 2, 0);
+    unsigned long block = 1UL << 1, was = 99;
+    sigprocmask(0, &block, 0);  // SIG_BLOCK
+    check("sigprocmask keeps the thread's mask, and libc's timer signal in it",
+          sigprocmask(2, 0, &was) == 0 && was == (block | kTimerSignal), 0);
+    unsigned long none = 0;
+    sigprocmask(2, &none, 0);  // SIG_SETMASK: a blocked SIGSEGV would turn a later fault into a crash
+    void* timer = 0;
+    check("timer_create gives an id", timer_create(1, 0, &timer) == 0 && timer != 0, 0);
+    check("dirname", strcmp(dirname("/data/app/lib.so"), "/data/app") == 0 && strcmp(dirname("lib.so"), ".") == 0 &&
+                         strcmp(dirname("/lib.so"), "/") == 0, 0);
+    check("basename", strcmp(basename("/data/app/lib.so/"), "lib.so") == 0, 0);
+    check("fnmatch", fnmatch("*.so", "libc.so", 0) == 0 && fnmatch("lib[a-c]?.so", "libcx.so", 0) == 0 &&
+                         fnmatch("*.so", "lib/c.so", 2) != 0 && fnmatch("[!a]*", "abc", 0) != 0, 0);
+    char path[512];
+    snprintf(path, sizeof path, "%s/tmpXXXXXX", dir);
+    const int fd = mkstemp(path);
+    check("mkstemp creates a new file", fd >= 0 && strcmp(path + strlen(path) - 6, "XXXXXX") != 0, path);
+    if (fd >= 0) close(fd);
+}
+
+// ---- signal delivery ---------------------------------------------------------------
+// Faults reach the handler sigaction installed, with Linux's siginfo_t and
+// ucontext_t, on the alternate stack when asked, and what the handler leaves
+// in the ucontext is what the thread resumes with (Mono and Dart redirect
+// rip; a guard-page scheme fixes the mapping and returns). raise(), kill()
+// and pthread_kill deliver to the calling thread at once and to another
+// thread by injection; sa_mask, SA_NODEFER, SA_RESETHAND and a blocked
+// signal's pending delivery behave as on Linux.
+int raise(int);
+int kill(int, int);
+int getpid(void);
+int sched_yield(void);
+int pthread_kill(pthread_t, int);
+int sigsetjmp(long*, int);
+void siglongjmp(long*, int);
+void abort(void);
+void (*signal(int, void (*)(int)))(int);
+
+typedef struct {  // siginfo_t: the union is 8-aligned, at +16
+    int signo, err, code, pad;
+    union {
+        struct {
+            int pid;
+            unsigned uid;
+        } kill;
+        void* addr;
+    } u;
+    char fill[104];
+} guest_siginfo;
+typedef struct {  // ucontext_t, x86_64: gregs at +40, REG_RSP 15, REG_RIP 16
+    unsigned long flags;
+    void* link;
+    struct guest_stack stack;
+    unsigned long gregs[23];
+    void* fpregs;
+    unsigned long reserved1[8];
+    unsigned long sigmask;
+    char padding[120];
+    char fpregs_mem[512];
+} guest_ucontext;
+#define REG_RSP 15
+#define REG_RIP 16
+#define SA_SIGINFO 4
+#define SA_ONSTACK 0x08000000
+#define SA_NODEFER 0x40000000
+#define SA_RESETHAND 0x80000000
+
+static volatile int g_sig_seen, g_sig_code, g_sig_pid, g_sig_uc_ok, g_alt_flags, g_alt_ucflags;
+static void* g_sig_addr;
+static void* g_alt_local;
+static void* g_alt_ucsp;
+static unsigned long g_sig_mask_inside;
+
+static void on_info(int sig, guest_siginfo* info, void* ucp) {
+    guest_ucontext* uc = ucp;
+    int local;
+    struct guest_stack q;
+    g_sig_seen = sig;
+    g_sig_code = info->code;
+    g_sig_pid = info->u.kill.pid;
+    g_sig_uc_ok = uc && uc->gregs[REG_RIP] != 0 && uc->gregs[REG_RSP] != 0;
+    sigprocmask(0, 0, &g_sig_mask_inside);
+    g_alt_local = &local;
+    sigaltstack(0, &q);
+    g_alt_flags = q.flags;
+    g_alt_ucsp = uc->stack.sp;
+    g_alt_ucflags = uc->stack.flags;
+}
+static void on_plain(int sig) { g_sig_seen = sig; }
+
+// A leaf with its return address at [rsp] (no frame, no stack protector): a
+// handler that redirects rip to recovered_leaf makes it return 77 instead.
+__attribute__((noinline, no_stack_protector)) static int recovered_leaf(void) { return 77; }
+__attribute__((noinline, no_stack_protector)) static int bad_leaf(void) { return *(volatile int*)16; }
+static volatile int g_segv_count;
+static void on_segv_redirect(int sig, guest_siginfo* info, void* ucp) {
+    guest_ucontext* uc = ucp;
+    (void)sig;
+    ++g_segv_count;
+    g_sig_code = info->code;
+    g_sig_addr = info->u.addr;
+    uc->gregs[REG_RIP] = (unsigned long)&recovered_leaf;
+}
+
+static void* g_fix_page;
+static void on_segv_fix(int sig, guest_siginfo* info, void* uc) {
+    (void)sig;
+    (void)uc;
+    ++g_segv_count;
+    g_sig_code = info->code;
+    if (info->u.addr == g_fix_page) mprotect(g_fix_page, 4096, 3);  // PROT_READ | PROT_WRITE
+}
+
+static volatile int g_worker_go, g_worker_hit, g_worker_tid, g_handler_tid;
+static void on_usr1_thread(int sig) {
+    (void)sig;
+    g_handler_tid = gettid();
+    g_worker_hit = 1;
+}
+static void* signal_worker(void* arg) {
+    (void)arg;
+    g_worker_tid = gettid();
+    g_worker_go = 1;
+    for (int i = 0; i < 20000000 && !g_worker_hit; ++i) sched_yield();
+    return 0;
+}
+
+static long g_jmp[11];  // sigjmp_buf
+static void on_abrt(int sig) {
+    (void)sig;
+    siglongjmp(g_jmp, 1);
+}
+
+static void test_signal_delivery(void) {
+    unsigned long none = 0, mask = 99;
+    struct guest_sigaction sa = {SA_SIGINFO, 0, (void*)on_segv_redirect, 0, 0}, back;
+    sigprocmask(2, &none, 0);
+    sigaction(11, &sa, 0);
+    g_segv_count = 0;
+    int r = bad_leaf();
+    check("a SIGSEGV handler sees si_addr and si_code and redirects rip", r == 77 && g_segv_count == 1 &&
+                                                                              g_sig_addr == (void*)16 && g_sig_code == 1, 0);
+    g_fix_page = mmap(0, 4096, 0, 0x22, -1, 0);  // PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS
+    sa.handler = (void*)on_segv_fix;
+    sigaction(11, &sa, 0);
+    g_segv_count = 0;
+    int v = g_fix_page != (void*)-1 ? *(volatile int*)g_fix_page : -1;
+    check("a SIGSEGV handler that fixes the mapping returns to the retried load", v == 0 && g_segv_count == 1 &&
+                                                                                      (g_sig_code == 1 || g_sig_code == 2), 0);
+    if (g_fix_page != (void*)-1) munmap(g_fix_page, 4096);
+    struct guest_sigaction dfl = {0, 0, 0, 0, 0};
+    sigaction(11, &dfl, 0);
+
+    sa.handler = (void*)on_info;
+    sa.mask = 1UL << 11;  // SIGUSR2 in sa_mask
+    sigaction(10, &sa, 0);
+    g_sig_seen = 0;
+    raise(10);
+    check("raise(SIGUSR1) runs the handler before returning, with siginfo and ucontext",
+          g_sig_seen == 10 && g_sig_code == -6 && g_sig_pid == getpid() && g_sig_uc_ok, 0);
+    check("the handler runs with the signal and sa_mask blocked",
+          (g_sig_mask_inside & (1UL << 9)) && (g_sig_mask_inside & (1UL << 11)), 0);
+    sigprocmask(0, 0, &mask);
+    check("the mask is restored after the handler", mask == kTimerSignal, 0);
+    sa.flags = SA_SIGINFO | SA_NODEFER;
+    sa.mask = 0;
+    sigaction(10, &sa, 0);
+    raise(10);
+    check("SA_NODEFER leaves the signal unblocked in the handler", !(g_sig_mask_inside & (1UL << 9)), 0);
+    sa.flags = SA_SIGINFO | SA_RESETHAND;
+    sigaction(10, &sa, 0);
+    g_sig_seen = 0;
+    raise(10);
+    check("SA_RESETHAND: one delivery, then SIG_DFL",
+          g_sig_seen == 10 && sigaction(10, 0, &back) == 0 && back.handler == 0, 0);
+
+    sa.flags = SA_SIGINFO;
+    sigaction(10, &sa, 0);
+    unsigned long usr1 = 1UL << 9;
+    sigprocmask(0, &usr1, 0);  // SIG_BLOCK
+    g_sig_seen = 0;
+    raise(10);
+    int held = g_sig_seen == 0;
+    sigprocmask(1, &usr1, 0);  // SIG_UNBLOCK
+    check("a blocked signal stays pending until sigprocmask unblocks it", held && g_sig_seen == 10, 0);
+
+    signal(12, on_plain);
+    check("signal() installs SA_RESTART | SA_ONSTACK", sigaction(12, 0, &back) == 0 && back.handler == (void*)on_plain &&
+                                                           back.flags == 0x18000000, 0);
+    g_sig_seen = 0;
+    kill(getpid(), 12);
+    check("kill(getpid(), SIGUSR2) runs the handler", g_sig_seen == 12, 0);
+
+    char* alt = malloc(65536);
+    struct guest_stack ss = {alt, 0, 65536}, off = {0, 2, 0};
+    sa.flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(10, &sa, 0);
+    check("sigaltstack accepts a 64 KiB stack", sigaltstack(&ss, 0) == 0, 0);
+    g_alt_local = 0;
+    raise(10);
+    check("SA_ONSTACK runs the handler on the alternate stack, SS_ONSTACK while there",
+          (char*)g_alt_local >= alt && (char*)g_alt_local < alt + 65536 && g_alt_flags == 1 && g_alt_ucsp == alt &&
+              g_alt_ucflags == 0,
+          0);
+    sigaltstack(&off, 0);
+    sa.flags = SA_SIGINFO;
+    sigaction(10, &sa, 0);
+    raise(10);
+    check("without SA_ONSTACK the handler runs on the thread's stack",
+          !((char*)g_alt_local >= alt && (char*)g_alt_local < alt + 65536) && g_alt_flags == 2, 0);
+    free(alt);
+
+    pthread_t w;
+    g_worker_go = g_worker_hit = 0;
+    pthread_create(&w, 0, signal_worker, 0);
+    while (!g_worker_go) sched_yield();
+    signal(10, on_usr1_thread);
+    int rc = pthread_kill(w, 10);
+    pthread_join(w, 0);
+    char detail[96];
+    snprintf(detail, sizeof detail, "rc %d, hit %d, handler on %d, worker %d", rc, g_worker_hit, g_handler_tid,
+             g_worker_tid);
+    check("pthread_kill delivers SIGUSR1 on the target thread, by injection",
+          rc == 0 && g_worker_hit && g_handler_tid == g_worker_tid, detail);
+
+    signal(6, on_abrt);
+    int reached = 0;
+    if (sigsetjmp(g_jmp, 1) == 0) {
+        abort();
+    } else {
+        reached = 1;
+    }
+    sigprocmask(0, 0, &mask);
+    check("abort() reaches the SIGABRT handler, which siglongjmps out; sigsetjmp(1) restored the mask",
+          reached && mask == kTimerSignal, 0);
+    signal(6, 0);
+    sigaction(10, &sa, 0);
+    g_sig_seen = 0;
+    raise(10);
+    check("delivery works again after the longjmp", g_sig_seen == 10, 0);
+    sigaction(10, &dfl, 0);
+    sigaction(12, &dfl, 0);
+}
+
+// ---- signals that end a wait -----------------------------------------------------------
+// A thread asleep in the shim takes a signal another thread sends it as a Linux thread takes one
+// in a system call: the wait ends, the handler runs on that thread, and the call fails with EINTR
+// (sem_wait, the futex call without SA_RESTART, nanosleep whatever SA_RESTART says, poll and
+// epoll_wait) or waits on (SA_RESTART; a condition variable, whose caller's loop waits again after
+// a spurious wake). Boehm's collector (il2cpp, Mono) stops the world this way: pthread_kill to every
+// thread, many of them blocked, and a wait for each handler's answer; a sampling profiler's tgkill
+// (Chromium's stack copier) waits for the sampled thread's handler too.
+typedef struct { unsigned count; int reserved[3]; } sem_t;
+int sem_init(sem_t*, int, unsigned);
+int sem_wait(sem_t*);
+int sem_post(sem_t*);
+int sem_destroy(sem_t*);
+#define SA_RESTART 0x10000000
+
+enum { kWaitSem, kWaitFutex, kWaitNanosleep, kWaitCond, kWaitPoll, kWaitEpoll };
+static sem_t g_wait_sem;
+static volatile int g_wait_kind, g_wait_rc, g_wait_errno, g_wait_hits, g_wait_done, g_wait_handler_tid, g_waiter_tid,
+    g_wait_release, g_wait_cond_waits;
+static volatile unsigned g_wait_word;
+static pthread_mutex_t g_wait_mu;
+static pthread_cond_t g_wait_cv;
+static int g_wait_fd, g_wait_epoll;
+static void on_wait_signal(int sig) {
+    (void)sig;
+    g_wait_handler_tid = gettid();
+    ++g_wait_hits;
+}
+static void* blocked_waiter(void* arg) {
+    (void)arg;
+    g_waiter_tid = gettid();
+    if (g_wait_kind == kWaitSem) {
+        g_wait_rc = sem_wait(&g_wait_sem);
+    } else if (g_wait_kind == kWaitFutex) {
+        g_wait_rc = (int)syscall(202, &g_wait_word, 128, 0, 0);  // FUTEX_WAIT_PRIVATE while the word is 0
+    } else if (g_wait_kind == kWaitNanosleep) {
+        struct timespec t = {30, 0}, rem;
+        g_wait_rc = nanosleep(&t, &rem);
+    } else if (g_wait_kind == kWaitCond) {
+        pthread_mutex_lock(&g_wait_mu);
+        g_wait_rc = 0;
+        while (!g_wait_release && g_wait_rc == 0) {
+            ++g_wait_cond_waits;
+            g_wait_rc = pthread_cond_wait(&g_wait_cv, &g_wait_mu);
+        }
+        pthread_mutex_unlock(&g_wait_mu);
+    } else if (g_wait_kind == kWaitPoll) {
+        struct pollfd p = {g_wait_fd, 1, 0};
+        g_wait_rc = poll(&p, 1, 30000);
+    } else {
+        struct epoll_event ev;
+        g_wait_rc = epoll_wait(g_wait_epoll, &ev, 1, 30000);
+    }
+    g_wait_errno = *__errno();
+    g_wait_done = 1;
+    return 0;
+}
+static int wait_for_flag(volatile int* flag, int want, int ms) {
+    for (int i = 0; i < ms && *flag != want; ++i) usleep(1000);
+    return *flag == want;
+}
+// Lets a waiter of any kind go.
+static void release_waiter(void) {
+    sem_post(&g_wait_sem);
+    g_wait_word = 1;
+    syscall(202, &g_wait_word, 129, 1);  // FUTEX_WAKE_PRIVATE
+    pthread_mutex_lock(&g_wait_mu);
+    g_wait_release = 1;
+    pthread_cond_signal(&g_wait_cv);
+    pthread_mutex_unlock(&g_wait_mu);
+    unsigned long long one = 1;
+    write(g_wait_fd, &one, sizeof one);  // poll's and epoll_wait's eventfd
+}
+// Starts a waiter of `kind`, lets it fall asleep, signals it and reports what came of it.
+static void signal_blocked(int kind, int flags, const char* what) {
+    struct guest_sigaction sa = {flags, 0, (void*)on_wait_signal, 0, 0};
+    sigaction(10, &sa, 0);
+    g_wait_kind = kind;
+    g_wait_rc = 99;
+    g_wait_errno = g_wait_hits = g_wait_done = g_wait_handler_tid = g_waiter_tid = g_wait_release = 0;
+    g_wait_cond_waits = 0;
+    g_wait_word = 0;
+    sem_init(&g_wait_sem, 0, 0);
+    g_wait_fd = eventfd(0, 0);
+    g_wait_epoll = epoll_create1(0);
+    struct epoll_event in = {1 /* EPOLLIN */, 0};
+    epoll_ctl(g_wait_epoll, 1 /* EPOLL_CTL_ADD */, g_wait_fd, &in);
+    pthread_t w;
+    pthread_create(&w, 0, blocked_waiter, 0);
+    while (!g_waiter_tid) sched_yield();
+    usleep(50000);  // asleep in the wait by now
+    const int rc = pthread_kill(w, 10);
+    const int hit = wait_for_flag(&g_wait_hits, 1, 3000);
+    char detail[128];
+    // SA_RESTART restarts a wait, never a sleep or a poll: Linux's nanosleep, poll and epoll_wait end with
+    // EINTR either way. A condition variable's caller waits again whatever the flags.
+    if (((flags & SA_RESTART) && kind <= kWaitFutex) || kind == kWaitCond) {
+        usleep(50000);
+        const int still_waiting = !g_wait_done;
+        release_waiter();
+        wait_for_flag(&g_wait_done, 1, 3000);
+        snprintf(detail, sizeof detail, "rc %d, hits %d, waited on %d, then %d", rc, g_wait_hits, still_waiting,
+                 g_wait_rc);
+        check(what, rc == 0 && hit && g_wait_handler_tid == g_waiter_tid && still_waiting && g_wait_rc == 0, detail);
+    } else {
+        wait_for_flag(&g_wait_done, 1, 3000);
+        snprintf(detail, sizeof detail, "rc %d, hits %d, handler on %d, waiter %d, returned %d errno %d", rc,
+                 g_wait_hits, g_wait_handler_tid, g_waiter_tid, g_wait_rc, g_wait_errno);
+        check(what,
+              rc == 0 && hit && g_wait_handler_tid == g_waiter_tid && g_wait_done && g_wait_rc == -1 &&
+                  g_wait_errno == 4,
+              detail);
+    }
+    if (!g_wait_done) release_waiter();  // let it go, whatever happened
+    pthread_join(w, 0);
+    sem_destroy(&g_wait_sem);
+    close(g_wait_epoll);
+    close(g_wait_fd);
+}
+static void test_signal_ends_wait(void) {
+    signal_blocked(kWaitSem, 0, "a thread blocked in sem_wait runs the handler and sem_wait fails with EINTR");
+    signal_blocked(kWaitSem, SA_RESTART, "with SA_RESTART the handler runs and sem_wait waits on for its post");
+    signal_blocked(kWaitFutex, 0, "a thread blocked in the futex call runs the handler and the call fails with EINTR");
+    signal_blocked(kWaitNanosleep, SA_RESTART, "a thread in nanosleep runs the handler and the sleep ends with EINTR");
+    signal_blocked(kWaitCond, SA_RESTART,
+                   "a thread in pthread_cond_wait runs the handler and waits on for its signal (a spurious wake "
+                   "at most)");
+    signal_blocked(kWaitPoll, SA_RESTART, "a thread in poll runs the handler and poll fails with EINTR");
+    signal_blocked(kWaitEpoll, SA_RESTART, "a thread in epoll_wait runs the handler and it fails with EINTR");
+    struct guest_sigaction dfl = {0, 0, 0, 0, 0};
+    sigaction(10, &dfl, 0);
+}
+
+// ---- timers that send signals, and signals to the whole process ----------------------------
+// alarm, setitimer and the POSIX timers expire (src/bionic/timers.cpp), with the kernel's siginfo_t;
+// a signal sent to the process goes to a thread that does not block it or waits for it; a thread
+// starts with its creator's blocked set.
+unsigned alarm(unsigned);
+int setitimer(int, const long*, long*);  // struct itimerval: interval and value, seconds and microseconds
+int getitimer(int, long*);
+int timer_settime(void*, int, const struct itimerspec*, struct itimerspec*);
+int timer_gettime(void*, struct itimerspec*);
+int timer_delete(void*);
+int timer_getoverrun(void*);
+int sigqueue(int, int, long);
+int gettid(void);
+int sigwait(const unsigned long*, int*);
+struct guest_sigevent {
+    long value;
+    int signo, notify;
+    union {
+        int tid;
+        struct {
+            void (*function)(long);
+            void* attributes;
+        } thread;
+    } u;
+    char rest[32];
+};
+static volatile int g_timer_hits, g_timer_code, g_timer_tid, g_timer_overruns;
+static volatile long g_timer_value;
+static void on_timer(int sig, guest_siginfo* info, void* uc) {
+    (void)sig, (void)uc;
+    g_timer_code = info->code;
+    g_timer_value = *(long*)((char*)info + 24);  // si_value, a timer's and sigqueue's alike
+    if (info->code == -2) g_timer_overruns += ((int*)info)[5];
+    g_timer_tid = gettid();
+    ++g_timer_hits;
+}
+static volatile int g_call_hits, g_call_tid;
+static volatile long g_call_value;
+static void on_timer_call(long value) {
+    g_call_value = value;
+    g_call_tid = gettid();
+    ++g_call_hits;
+}
+static volatile int g_waiter_ready, g_waiter_sig, g_waiter_blocked;
+static void* sigwait_thread(void* arg) {
+    (void)arg;
+    unsigned long now = 0;
+    const unsigned long usr2 = 1ul << 11;
+    sigprocmask(2, 0, &now);
+    g_waiter_blocked = (now & usr2) != 0;  // inherited: this thread blocked nothing itself
+    g_waiter_ready = 1;
+    int sig = 0;
+    sigwait(&usr2, &sig);
+    g_waiter_sig = sig;
+    return 0;
+}
+static void spin_until(volatile int* flag, int want, int ms) {  // awake, in guest code
+    const long t0 = ms_now(1);
+    while (*flag < want && ms_now(1) - t0 < ms) {}
+}
+static void test_timers(void) {
+    char b[160];
+    struct guest_sigaction act = {SA_SIGINFO | SA_RESTART, 0, (void*)on_timer, 0, 0}, dfl = {0, 0, 0, 0, 0};
+    sigaction(14, &act, 0);  // SIGALRM
+    long it[4] = {0, 0, 0, 50000}, old[4];
+
+    long t0 = ms_now(1);
+    check("setitimer(ITIMER_REAL) arms", setitimer(0, it, old) == 0 && old[2] == 0 && old[3] == 0, 0);
+    check("getitimer shows what is left", getitimer(0, old) == 0 && old[2] == 0 && old[3] > 0 && old[3] <= 50000, 0);
+    spin_until(&g_timer_hits, 1, 2000);
+    snprintf(b, sizeof b, "hits %d after %ld ms, si_code %d", g_timer_hits, ms_now(1) - t0, g_timer_code);
+    check("SIGALRM arrives when it expires, from the kernel, on the thread that armed it",
+          g_timer_hits == 1 && ms_now(1) - t0 >= 49 && g_timer_code == 0x80 && g_timer_tid == gettid(), b);
+    usleep(80000);
+    check("once", g_timer_hits == 1 && getitimer(0, old) == 0 && old[3] == 0, 0);
+
+    g_timer_hits = 0;
+    it[1] = it[3] = 20000;
+    setitimer(0, it, 0);
+    spin_until(&g_timer_hits, 3, 2000);
+    it[1] = it[3] = 0;
+    setitimer(0, it, old);
+    const int stopped = g_timer_hits;
+    usleep(60000);
+    snprintf(b, sizeof b, "%d hits, %d after the stop", stopped, g_timer_hits - stopped);
+    check("an interval repeats until it is set to nothing", stopped >= 3 && g_timer_hits == stopped && old[1] == 20000, b);
+    check("setitimer refuses a million microseconds and a timer it does not know",
+          (it[3] = 1000000, setitimer(0, it, 0)) == -1 && *__errno() == 22 && setitimer(3, 0, 0) == -1, 0);
+
+    check("alarm answers the seconds left of the one before", alarm(100) == 0 && alarm(0) == 100 && alarm(0) == 0, 0);
+    g_timer_hits = 0;
+    alarm(1);
+    struct timespec three = {3, 0};
+    t0 = ms_now(1);
+    const int slept = nanosleep(&three, 0);
+    check("alarm ends a sleep with EINTR", slept == -1 && *__errno() == 4 && g_timer_hits == 1 && ms_now(1) - t0 < 2500, 0);
+
+    sigaction(27, &act, 0);  // SIGPROF, on the process's CPU time
+    g_timer_hits = 0;
+    it[1] = 0, it[3] = 60000;
+    setitimer(2, it, 0);
+    spin_until(&g_timer_hits, 1, 5000);
+    check("ITIMER_PROF counts processor time", g_timer_hits == 1, 0);
+    sigaction(27, &dfl, 0);
+
+    // POSIX timers.
+    struct guest_sigevent ev;
+    memset(&ev, 0, sizeof ev);
+    ev.value = 0x1122334455667788;
+    ev.signo = 10;
+    sigaction(10, &act, 0);
+    void* timer = 0;
+    struct itimerspec ts = {0, 0, 0, 30000000}, left = {0, 0, 0, 0};
+    g_timer_hits = 0;
+    check("timer_create(SIGEV_SIGNAL)", timer_create(1, &ev, &timer) == 0 && timer, 0);
+    check("timer_settime arms it", timer_settime(timer, 0, &ts, 0) == 0 && timer_gettime(timer, &left) == 0 &&
+                                       left.value_nsec > 0 && left.value_nsec <= 30000000, 0);
+    spin_until(&g_timer_hits, 1, 2000);
+    snprintf(b, sizeof b, "hits %d, si_code %d, value %lx", g_timer_hits, g_timer_code, g_timer_value);
+    check("its signal has SI_TIMER and the value", g_timer_hits == 1 && g_timer_code == -2 && g_timer_value == ev.value, b);
+    check("a one-shot timer is disarmed after it", timer_gettime(timer, &left) == 0 && left.value_nsec == 0, 0);
+
+    // Expiries while the signal is blocked are one signal, and the rest its overrun.
+    const unsigned long usr1 = 1ul << 9;
+    sigprocmask(0, &usr1, 0);
+    g_timer_hits = g_timer_overruns = 0;
+    ts.interval_nsec = ts.value_nsec = 10000000;
+    timer_settime(timer, 0, &ts, 0);
+    usleep(150000);
+    ts.interval_nsec = 0, ts.value_nsec = 900000000;
+    sigprocmask(1, &usr1, 0);
+    const int first = g_timer_overruns, count = timer_getoverrun(timer);
+    timer_settime(timer, 0, &ts, 0);
+    snprintf(b, sizeof b, "si_overrun %d, timer_getoverrun %d", first, count);
+    check("expiries of a blocked signal are its overrun", first >= 5 && count >= 0, b);
+    check("timer_delete, and the id is gone", timer_delete(timer) == 0 && timer_gettime(timer, &left) == -1 && *__errno() == 22, 0);
+
+    ev.notify = 2;  // SIGEV_THREAD
+    ev.u.thread.function = on_timer_call;
+    ev.u.thread.attributes = 0;
+    ts.interval_nsec = ts.value_nsec = 20000000;
+    check("timer_create(SIGEV_THREAD)", timer_create(0, &ev, &timer) == 0 && timer_settime(timer, 0, &ts, 0) == 0, 0);
+    spin_until(&g_call_hits, 1, 2000);
+    usleep(100000);
+    timer_delete(timer);
+    usleep(30000);
+    const int calls = g_call_hits;
+    usleep(80000);
+    snprintf(b, sizeof b, "%d calls", calls);
+    check("it calls its function on a thread of its own, until it is deleted",
+          calls >= 3 && g_call_hits == calls && g_call_value == ev.value && g_call_tid != gettid(), b);
+    ev.notify = 9;
+    check("timer_create refuses what is no notification, and an unknown clock",
+          timer_create(1, &ev, &timer) == -1 && *__errno() == 22 && timer_create(55, 0, &timer) == -1, 0);
+
+    // To the process.
+    g_timer_hits = 0;
+    check("sigqueue's value reaches the handler", sigqueue(getpid(), 10, 77) == 0 && g_timer_hits == 1 &&
+                                                      g_timer_code == -1 && g_timer_value == 77, 0);
+    const unsigned long usr2 = 1ul << 11;
+    sigprocmask(0, &usr2, 0);
+    pthread_t w;
+    pthread_create(&w, 0, sigwait_thread, 0);
+    wait_for_flag(&g_waiter_ready, 1, 2000);
+    check("a thread starts with its creator's blocked signals", g_waiter_blocked, 0);
+    usleep(30000);
+    kill(getpid(), 12);
+    wait_for_flag(&g_waiter_sig, 12, 2000);
+    check("kill(getpid()) of a signal the caller blocks reaches the thread in sigwait", g_waiter_sig == 12, 0);
+    if (g_waiter_sig != 12) pthread_kill(w, 12);
+    pthread_join(w, 0);
+    sigprocmask(1, &usr2, 0);
+    sigaction(10, &dfl, 0);
+    sigaction(14, &dfl, 0);
+}
+
+// ---- *at() calls and Android's CA store ----------------------------------------
+// Dart's dart:io opens every file with openat and lists directories with
+// fdopendir; its TLS loads /system/etc/security/cacerts that way. The runner
+// sets WINAPK_TEST_CACERT to "<subject_hash_old> <first base64 line>" of a
+// root from the Windows store, computed with CryptoAPI.
+static void test_at_and_cacerts(const char* dir) {
+    char sub[512], path[512], buf[256];
+    snprintf(sub, sizeof sub, "%s/bionic_at_dir", dir);
+    mkdir(sub, 0755);
+    snprintf(path, sizeof path, "%s/at.txt", sub);
+    int fd = open(path, 01 | 0100 | 01000, 0644);
+    if (fd >= 0) { write(fd, "at!\n", 4); close(fd); }
+    const int dfd = open(sub, 0200000);  // O_DIRECTORY
+    check("open(O_DIRECTORY)", dfd >= 0, 0);
+    fd = openat(dfd, "at.txt", 0);
+    memset(buf, 0, sizeof buf);
+    check("openat relative to a directory descriptor", fd >= 0 && read(fd, buf, 4) == 4 && strcmp(buf, "at!\n") == 0,
+          buf);
+    if (fd >= 0) close(fd);
+    fd = __openat_2(-100, path, 0);  // AT_FDCWD
+    check("__openat_2 with AT_FDCWD", fd >= 0, 0);
+    if (fd >= 0) close(fd);
+    struct stat st;
+    check("fstatat relative to a directory descriptor", fstatat(dfd, "at.txt", &st, 0) == 0 && st.size == 4, 0);
+    check("openat of a missing file sets ENOENT", openat(dfd, "missing", 0) < 0 && *__errno() == 2, 0);
+    snprintf(path, sizeof path, "%s/made", sub);
+    check("mkdirat relative to a directory descriptor", mkdirat(dfd, "made", 0755) == 0 && stat(path, &st) == 0 &&
+                                                            (st.mode & 0170000) == 0040000, 0);
+    rmdir(path);
+    snprintf(path, sizeof path, "%s/at.txt", sub);
+    // LevelDB syncs the database directory after its MANIFEST, and a file
+    // opened read-only may be synced too.
+    check("fsync of a directory descriptor", fsync(dfd) == 0 && fdatasync(dfd) == 0, 0);
+    fd = openat(dfd, "at.txt", 0);
+    check("fsync of a read-only descriptor", fd >= 0 && fsync(fd) == 0, 0);
+    if (fd >= 0) close(fd);
+    DIR* d = fdopendir(dfd);
+    int found = 0;
+    for (struct dirent* e; d && (e = readdir(d));) found |= strcmp(e->d_name, "at.txt") == 0;
+    check("fdopendir lists the directory", found, 0);
+    check("dirfd gives fdopendir's descriptor", d && dirfd(d) == dfd, 0);
+    if (d) closedir(d);  // closes dfd
+    unlink(path);
+    rmdir(sub);
+
+    const int cfd = openat(-100, "/system/etc/security/cacerts", 0200000 | 02000000);  // O_DIRECTORY | O_CLOEXEC
+    check("/system/etc/security/cacerts opens", cfd >= 0, 0);
+    d = cfd >= 0 ? fdopendir(cfd) : 0;
+    int roots = 0, match = 0;
+    const char* want = getenv("WINAPK_TEST_CACERT");
+    for (struct dirent* e; d && (e = readdir(d));) {
+        if (e->d_name[0] == '.') continue;
+        ++roots;
+        if (!want || strncmp(e->d_name, want, 8) != 0 || e->d_name[8] != '.') continue;
+        fd = openat(dirfd(d), e->d_name, 0);
+        memset(buf, 0, sizeof buf);
+        if (fd >= 0 && read(fd, buf, sizeof buf - 1) > 0 && strstr(buf, want + 9)) match = 1;
+        if (fd >= 0) close(fd);
+    }
+    if (d) closedir(d);
+    snprintf(buf, sizeof buf, "%d roots", roots);
+    check("the CA store has the roots Windows trusts", roots > 0, buf);
+    check("a root from the Windows store is there, named <subject_hash_old>.N", want && match, want);
+    check("the Android 14 spelling (/apex/com.android.conscrypt/cacerts) is the same store",
+          stat("/apex/com.android.conscrypt/cacerts", &st) == 0 && (st.mode & 0170000) == 0040000, 0);
+}
+
+// ---- gaps the app sweep found ------------------------------------------------------
+// random(3), fork/waitpid, sched_getaffinity, FORTIFY's FD_*, cleanup
+// handlers, link, fts, popen/system, fscanf, strptime, the lround family and
+// ATrace. See src/bionic/misc.cpp, stdio.cpp, pthread.cpp, fd.cpp, printf.cpp.
+long random(void);
+void srandom(unsigned);
+int rand(void);
+void srand(unsigned);
+char* initstate(unsigned, char*, size_t);
+char* setstate(char*);
+int vfork(void);
+int fork(void);
+int waitpid(int, int*, int);
+int sched_getaffinity(int, size_t, void*);
+typedef struct { unsigned long fds_bits[16]; } fd_set;
+void __FD_SET_chk(int, fd_set*, size_t);
+void __FD_CLR_chk(int, fd_set*, size_t);
+int __FD_ISSET_chk(int, const fd_set*, size_t);
+struct cleanup_t { struct cleanup_t* prev; void (*routine)(void*); void* arg; };
+void __pthread_cleanup_push(struct cleanup_t*, void (*)(void*), void*);
+void __pthread_cleanup_pop(struct cleanup_t*, int);
+void pthread_exit(void*);
+int link(const char*, const char*);
+FILE* popen(const char*, const char*);
+int pclose(FILE*);
+int system(const char*);
+int fscanf(FILE*, const char*, ...);
+struct tm { int sec, min, hour, mday, mon, year, wday, yday, isdst; long gmtoff; const char* zone; };
+char* strptime(const char*, const char*, struct tm*);
+long lroundf(float);
+long long llroundf(float);
+long long llrintf(float);
+long lroundl(long double);
+long long llroundl(long double);
+long lrintl(long double);
+long long llrintl(long double);
+_Bool ATrace_isEnabled(void);
+void ATrace_beginSection(const char*);
+void ATrace_endSection(void);
+void ATrace_beginAsyncSection(const char*, int);
+void ATrace_endAsyncSection(const char*, int);
+void ATrace_setCounter(const char*, long);
+
+typedef struct FTSENT {
+    struct FTSENT *cycle, *parent, *link;
+    long number;
+    void* pointer;
+    char *accpath, *path;
+    int err, symfd;
+    size_t pathlen, namelen;
+    unsigned long ino, dev;
+    unsigned nlink;
+    short level;
+    unsigned short info, flags, instr;
+    struct stat* statp;
+    char name[1];
+} FTSENT;
+typedef struct FTS FTS;
+FTS* fts_open(char* const*, int, int (*)(const FTSENT**, const FTSENT**));
+FTSENT* fts_read(FTS*);
+FTSENT* fts_children(FTS*, int);
+int fts_set(FTS*, FTSENT*, int);
+int fts_close(FTS*);
+
+static char g_cleanup_log[16];
+static void cleanup_note(void* arg) { strlcpy(g_cleanup_log + strlen(g_cleanup_log), arg, 2); }
+static void* cleanup_worker(void* arg) {
+    (void)arg;
+    struct cleanup_t a, b, c;
+    __pthread_cleanup_push(&a, cleanup_note, "a");
+    __pthread_cleanup_push(&b, cleanup_note, "b");
+    __pthread_cleanup_pop(&b, 1);  // runs b
+    __pthread_cleanup_push(&c, cleanup_note, "c");
+    __pthread_cleanup_pop(&c, 0);  // does not run c
+    pthread_exit((void*)5);        // runs a
+    return 0;
+}
+
+static int by_name(const FTSENT** x, const FTSENT** y) { return strcmp((*x)->name, (*y)->name); }
+
+static void put_file(const char* path, const char* text) {
+    FILE* f = fopen(path, "w");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+static void test_sweep_gaps(const char* dir) {
+    char b[512], path[512], other[512];
+
+    srandom(1);
+    long r1 = random(), r2 = random();
+    snprintf(b, sizeof b, "%ld %ld", r1, r2);
+    check_str("srandom(1); random() is the glibc/BSD additive sequence", b, "1804289383 846930886");
+    srand(1);
+    check("rand() is random() (Bionic)", rand() == 1804289383, 0);
+    static char state2[64], state0[16];
+    char* old = initstate(7, state2, sizeof state2);
+    r1 = random();
+    r2 = random();
+    const long r3 = random();
+    snprintf(b, sizeof b, "%ld %ld %ld", r1, r2, r3);
+    check_str("initstate(7, 64 bytes): the x**15 + x + 1 generator", b, "1539280666 119640454 760216337");
+    initstate(7, state0, sizeof state0);
+    snprintf(b, sizeof b, "%ld", random());
+    check_str("initstate(7, 16 bytes): the linear congruential type", b, "1282168116");
+    check("setstate back to the 64-byte state continues it", setstate(state2) == state0 && random() == 1561606870, 0);
+    setstate(old);
+    srandom(42);
+    snprintf(b, sizeof b, "%ld", random());
+    check_str("setstate back to the default table", b, "71876166");
+    check("initstate with fewer than 8 bytes fails", initstate(1, state0, 4) == 0, 0);
+    setstate(old);
+
+    *__errno() = 0;
+    check("vfork fails with ENOSYS (no child is made)", vfork() == -1 && *__errno() == 38, 0);
+    check("fork fails with ENOSYS", fork() == -1 && *__errno() == 38, 0);
+    int status = 0;
+    check("waitpid: no children (ECHILD)", waitpid(-1, &status, 0) == -1 && *__errno() == 10, 0);
+
+    unsigned long mask[16];
+    memset(mask, 0xff, sizeof mask);
+    int cpus = 0;
+    const int aff = sched_getaffinity(0, sizeof mask, mask);
+    for (int i = 0; i < 1024; ++i) cpus += (mask[i / 64] >> (i % 64)) & 1;
+    snprintf(b, sizeof b, "%d of %ld", cpus, sysconf(0x60));
+    check("sched_getaffinity: the process's CPUs, the rest cleared", aff == 0 && cpus >= 1 && cpus <= sysconf(0x60), b);
+    check("sched_getaffinity of this thread's id", sched_getaffinity(gettid(), sizeof mask, mask) == 0, 0);
+    check("sched_getaffinity with a set that is not whole longs: EINVAL",
+          sched_getaffinity(0, 4, mask) == -1 && *__errno() == 22, 0);
+    const long bytes = syscall(204, 0, sizeof mask, mask);  // the raw call returns the mask's size
+    check("syscall(SYS_sched_getaffinity) returns the bytes written", bytes > 0 && bytes % 8 == 0, 0);
+
+    fd_set set;
+    memset(&set, 0, sizeof set);
+    __FD_SET_chk(70, &set, sizeof set);
+    const int on = __FD_ISSET_chk(70, &set, sizeof set);
+    __FD_CLR_chk(70, &set, sizeof set);
+    check("__FD_SET_chk / __FD_ISSET_chk / __FD_CLR_chk", on == 1 && set.fds_bits[1] == 0 &&
+                                                               __FD_ISSET_chk(70, &set, sizeof set) == 0, 0);
+
+    pthread_t t;
+    void* result = 0;
+    g_cleanup_log[0] = 0;
+    pthread_create(&t, 0, cleanup_worker, 0);
+    pthread_join(t, &result);
+    check_str("cleanup handlers: pop(1) runs, pop(0) not, pthread_exit runs the pending one", g_cleanup_log, "ba");
+    check("pthread_exit's value reaches pthread_join", result == (void*)5, 0);
+
+    // link
+    snprintf(path, sizeof path, "%s/link_src.txt", dir);
+    snprintf(other, sizeof other, "%s/link_dst.txt", dir);
+    put_file(path, "linked\n");
+    unlink(other);
+    check("link makes a second name", link(path, other) == 0, 0);
+    FILE* f = fopen(other, "r");
+    b[0] = 0;
+    if (f) {
+        fgets(b, sizeof b, f);
+        fclose(f);
+    }
+    check_str("the second name reads the same file", b, "linked\n");
+    check("link onto an existing name: EEXIST", link(path, other) == -1 && *__errno() == 17, 0);
+    snprintf(b, sizeof b, "%s/no_such_file", dir);
+    check("link of a missing file: ENOENT", link(b, other) == -1 && *__errno() == 2, 0);
+    check("link of a directory: EPERM", link(dir, other) == -1 && *__errno() == 1, 0);
+    unlink(other);
+    unlink(path);
+
+    // fts
+    char root[512];
+    snprintf(root, sizeof root, "%s/fts_root", dir);
+    mkdir(root, 0755);
+    snprintf(path, sizeof path, "%s/sub", root);
+    mkdir(path, 0755);
+    snprintf(path, sizeof path, "%s/a.txt", root);
+    put_file(path, "aaa");
+    snprintf(path, sizeof path, "%s/sub/b.txt", root);
+    put_file(path, "bb");
+    char* roots[] = {root, 0};
+    FTS* fts = fts_open(roots, 0x10, by_name);  // FTS_PHYSICAL
+    char walk[256] = "";
+    int b_ok = 0;
+    for (FTSENT* e; fts && (e = fts_read(fts));) {
+        snprintf(walk + strlen(walk), sizeof walk - strlen(walk), "%s%d:%s", walk[0] ? " " : "", e->info,
+                 e->level == 0 ? "root" : e->name);
+        if (strcmp(e->name, "b.txt") == 0) {
+            b_ok = e->level == 2 && e->statp && e->statp->size == 2 && strstr(e->path, "fts_root/sub/b.txt") &&
+                   strcmp(e->accpath, e->path) == 0;
+        }
+    }
+    const int end_errno = *__errno();
+    // FTS_D 1, FTS_F 8, FTS_DP 6.
+    check_str("fts_read walks pre- and post-order, sorted", walk, "1:root 8:a.txt 1:sub 8:b.txt 6:sub 6:root");
+    check("fts entries: level, stat, path, accpath", b_ok, 0);
+    check("fts_read ends with errno 0", end_errno == 0, 0);
+    check("fts_close", fts && fts_close(fts) == 0, 0);
+    fts = fts_open(roots, 0x10, by_name);
+    FTSENT* top = fts ? fts_read(fts) : 0;
+    FTSENT* kids = top ? fts_children(fts, 0) : 0;
+    snprintf(walk, sizeof walk, "%s,%s", kids ? kids->name : "-", kids && kids->link ? kids->link->name : "-");
+    check_str("fts_children lists the directory", walk, "a.txt,sub");
+    walk[0] = 0;
+    for (FTSENT* e; fts && (e = fts_read(fts));) {
+        if (strcmp(e->name, "sub") == 0 && e->info == 1) fts_set(fts, e, 4);  // FTS_SKIP
+        snprintf(walk + strlen(walk), sizeof walk - strlen(walk), "%s%d:%s", walk[0] ? " " : "", e->info, e->name);
+    }
+    check_str("fts_set(FTS_SKIP) skips a directory", walk, "8:a.txt 1:sub 6:sub 6:fts_root");
+    if (fts) fts_close(fts);
+    snprintf(b, sizeof b, "%s/missing", dir);
+    char* missing[] = {b, 0};
+    fts = fts_open(missing, 0x10, 0);
+    FTSENT* m = fts ? fts_read(fts) : 0;
+    check("fts on a missing root: FTS_NS with ENOENT", m && m->info == 10 && m->err == 2, 0);
+    if (fts) fts_close(fts);
+    check("fts_open with an unknown option: EINVAL", fts_open(roots, 0x100, 0) == 0 && *__errno() == 22, 0);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/sub", root);
+    rmdir(path);
+    snprintf(path, sizeof path, "%s/a.txt", root);
+    unlink(path);
+    rmdir(root);
+
+    // popen / system: there is no shell, as when exec of /system/bin/sh fails
+    f = popen("getprop ro.build.fingerprint", "r");
+    check("popen gives a stream", f != 0, 0);
+    check("popen's stream reads end-of-file", f && fgets(b, sizeof b, f) == 0, 0);
+    check("pclose: the shell's exit status 127", f && pclose(f) == (127 << 8), 0);
+    f = popen("ls", "rw");
+    check("popen's mode is Bionic's: \"rw\" is \"r\"", f && fgets(b, sizeof b, f) == 0 && pclose(f) == (127 << 8), 0);
+    check("system(NULL) is 1, system(cmd) exits 127", system(0) == 1 && system("ls") == (127 << 8), 0);
+
+    // fscanf
+    snprintf(path, sizeof path, "%s/scan.txt", dir);
+    put_file(path, "12 9000000000 word 2.5\nrest\n");
+    f = fopen(path, "r");
+    int i = 0;
+    long l = 0;
+    double d = 0;
+    char word[16] = "";
+    const int n = f ? fscanf(f, "%d %ld %15s %lf", &i, &l, word, &d) : -2;
+    snprintf(b, sizeof b, "%d: %d %ld %s %.1f", n, i, l, word, d);
+    check_str("fscanf", b, "4: 12 9000000000 word 2.5");
+    check("fscanf leaves the stream after what it read", f && fscanf(f, "%15s", word) == 1 && strcmp(word, "rest") == 0,
+          word);
+    check("fscanf at end-of-file is EOF", f && fscanf(f, "%d", &i) == -1, 0);
+    if (f) fclose(f);
+    unlink(path);
+
+    // strptime
+    struct tm tm;
+    memset(&tm, 0, sizeof tm);
+    const char* in = "2024-02-29 13:45:07 rest";
+    char* end = strptime(in, "%Y-%m-%d %H:%M:%S", &tm);
+    snprintf(b, sizeof b, "%d %d %d %d:%d:%d yday %d wday %d", tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec,
+             tm.yday, tm.wday);
+    check_str("strptime fills the fields, yday and wday", b, "124 1 29 13:45:7 yday 59 wday 4");
+    check("strptime returns where it stopped", end == in + 19, 0);
+    memset(&tm, 0, sizeof tm);
+    end = strptime("Tue, 05 Mar 2024 08:09:10 +0130", "%a, %d %b %Y %H:%M:%S %z", &tm);
+    check("strptime with %a %b %z", end && tm.wday == 2 && tm.mon == 2 && tm.gmtoff == 5400, 0);
+    memset(&tm, 0, sizeof tm);
+    strptime("07:30 PM 69", "%I:%M %p %y", &tm);
+    check("strptime %p and %y (69 is 1969)", tm.hour == 19 && tm.year == 69, 0);
+    check("strptime refuses month 13", strptime("2024-13-01", "%Y-%m-%d", &tm) == 0, 0);
+
+    // The rounding family, float and long double (binary128).
+    volatile float hf = 2.5f;
+    volatile long double h = 2.5L, h3 = 3.5L, nh = -2.5L, big = 1e30L, tiny = 0.4999999999999999999999999L;
+    check("lroundf / llroundf / llrintf", lroundf(hf) == 3 && llroundf(hf) == 3 && llrintf(hf) == 2, 0);
+    check("lroundl / llroundl away from zero", lroundl(h) == 3 && llroundl(nh) == -3 && lroundl(tiny) == 0, 0);
+    check("lrintl / llrintl to nearest even", lrintl(h) == 2 && llrintl(h3) == 4 && lrintl(nh) == -2, 0);
+    check("lroundl out of range is LONG_MAX", lroundl(big) == 0x7fffffffffffffffL, 0);
+
+    ATrace_beginSection("test");
+    ATrace_endSection();
+    ATrace_beginAsyncSection("a", 1);
+    ATrace_endAsyncSection("a", 1);
+    ATrace_setCounter("c", 5);
+    check("ATrace: tracing is off, the markers do nothing", !ATrace_isEnabled(), 0);
+}
+
+// ---- calls the loader's fallback used to answer -----------------------------------
+// FORTIFY forms and plain calls the shim did not have. An import nobody provides is bound to a stub
+// that answers 0, which for these meant "done", "nothing ready" or "descriptor 0": __pwrite_chk's 0
+// kept Play services writing for ever. Each is either the real thing now or fails as Linux reports
+// it (src/bionic/, "calls that were missing").
+struct iovec { void* base; size_t len; };
+ssize_t writev(int, const struct iovec*, int);
+ssize_t readv(int, const struct iovec*, int);
+ssize_t pwritev(int, const struct iovec*, int, off_t);
+ssize_t preadv(int, const struct iovec*, int, off_t);
+ssize_t __pwrite_chk(int, const void*, size_t, off_t, size_t);
+ssize_t __pread_chk(int, void*, size_t, off_t, size_t);
+ssize_t __readlinkat_chk(int, const char*, char*, size_t, size_t);
+char* __getcwd_chk(char*, size_t, size_t);
+void* __memrchr_chk(const void*, int, size_t, size_t);
+void* __mempcpy_chk(void*, const void*, size_t, size_t);
+char* __stpncpy_chk(char*, const char*, size_t, size_t);
+char* __stpncpy_chk2(char*, const char*, size_t, size_t, size_t);
+void* memccpy(void*, const void*, int, size_t);
+int __poll_chk(struct pollfd*, unsigned long, int, size_t);
+int __ppoll_chk(struct pollfd*, unsigned long, const struct timespec*, const void*, size_t);
+int epoll_pwait2(int, struct epoll_event*, int, const struct timespec*, const void*);
+ssize_t sendfile(int, int, off_t*, size_t);
+int truncate(const char*, off_t);
+int renameat(int, const char*, int, const char*);
+int renameat2(int, const char*, int, const char*, unsigned);
+int readdir_r(DIR*, struct dirent*, struct dirent**);
+void rewinddir(DIR*);
+int scandir(const char*, struct dirent***, int (*)(const struct dirent*),
+            int (*)(const struct dirent**, const struct dirent**));
+int alphasort(const struct dirent**, const struct dirent**);
+int mkstemps(char*, int);
+int getc_unlocked(FILE*);
+int posix_spawn(int*, const char*, const void*, const void*, char* const[], char* const[]);
+int execv(const char*, char* const[]);
+int wait4(int, int*, int, void*);
+int openpty(int*, int*, char*, const void*, const void*);
+void* iconv_open(const char*, const char*);
+size_t iconv(void*, char**, size_t*, char**, size_t*);
+int iconv_close(void*);
+int regcomp(void*, const char*, int);
+int regexec(const void*, const char*, size_t, void*, int);
+void regfree(void*);
+void* mremap(void*, size_t, size_t, int, ...);
+int mlock(const void*, size_t);
+int munlock(const void*, size_t);
+int mlockall(int);
+int mincore(void*, size_t, unsigned char*);
+int setpriority(int, int, int);
+int getpriority(int, int);
+int symlink(const char*, const char*);
+int sigtimedwait(const unsigned long*, void*, const struct timespec*);
+int sigwait(const unsigned long*, int*);
+int pthread_spin_init(long*, int);
+int pthread_spin_lock(long*);
+int pthread_spin_trylock(long*);
+int pthread_spin_unlock(long*);
+int pthread_mutex_clocklock(pthread_mutex_t*, int, const struct timespec*);
+int sem_clockwait(sem_t*, int, const struct timespec*);
+const char* nl_langinfo(int);
+struct sysinfo {
+    long uptime;
+    unsigned long loads[3], totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+    unsigned short procs, pad;
+    unsigned long totalhigh, freehigh;
+    unsigned mem_unit;
+};
+int sysinfo(struct sysinfo*);
+int gethostbyname_r(const char*, void*, char*, size_t, void**, int*);
+void* gethostbyname(const char*);
+void* gethostbyname2(const char*, int);
+int* __get_h_errno(void);
+int ASharedMemory_create(const char*, size_t);
+size_t ASharedMemory_getSize(int);
+int ASharedMemory_setProt(int, int);
+int memfd_create(const char*, unsigned);
+
+static int only_txt(const struct dirent* e) {
+    const size_t n = strlen(e->d_name);
+    return n > 4 && strcmp(e->d_name + n - 4, ".txt") == 0;
+}
+
+// CLOCK_MONOTONIC's time `ms` from now.
+static struct timespec in_ms(long ms) {
+    struct timespec t;
+    clock_gettime(1, &t);
+    t.tv_nsec += ms * 1000000;
+    t.tv_sec += t.tv_nsec / 1000000000;
+    t.tv_nsec %= 1000000000;
+    return t;
+}
+
+int flock(int, int);
+
+// flock as Linux keeps it: one lock per open file, which a second call converts (MMKV takes a shared
+// lock, then upgrades it on the same descriptor: issue #198), and which another open file of the same
+// file conflicts with. LOCK_NB throughout, so a regression fails a check instead of hanging.
+static void test_flock(const char* dir) {
+    char path[512];
+    snprintf(path, sizeof path, "%s/flock.lock", dir);
+    int a = open(path, 01102, 0600);  // O_RDWR | O_CREAT | O_TRUNC
+    int b = open(path, 02, 0);        // O_RDWR: a second open file of it
+    check("flock: the files open", a >= 0 && b >= 0, why(a >= 0 && b >= 0));
+    check("flock: a shared lock", flock(a, 1 | 4) == 0, 0);
+    check("flock: the same lock again is no second lock", flock(a, 1 | 4) == 0, 0);
+    check("flock: another open file shares it", flock(b, 1 | 4) == 0, 0);
+    check("flock: an upgrade waits for the other's shared lock", flock(a, 2 | 4) == -1 && *__errno() == 11, 0);
+    check("flock: the other lets go", flock(b, 8) == 0, 0);
+    check("flock: the shared lock becomes exclusive on the same descriptor", flock(a, 2 | 4) == 0, 0);
+    check("flock: exclusive again is no second lock", flock(a, 2 | 4) == 0, 0);
+    check("flock: another open file cannot share an exclusive lock", flock(b, 1 | 4) == -1 && *__errno() == 11,
+          0);
+    check("flock: exclusive back to shared", flock(a, 1 | 4) == 0 && flock(b, 1 | 4) == 0, 0);
+    check("flock: one unlock ends a converted lock",
+          flock(b, 8) == 0 && flock(a, 8) == 0 && flock(b, 2 | 4) == 0 && flock(b, 8) == 0, 0);
+    check("flock: a lock goes with its descriptor's close", flock(a, 2 | 4) == 0 && close(a) == 0 &&
+                                                                  flock(b, 2 | 4) == 0,
+          0);
+    close(b);
+}
+
+// AF_UNIX sockets by name: a path of the app's and an abstract name, as Android has them. Windows'
+// AF_UNIX underneath (Windows 10 1803); Wine 9 has none, and socket() says so.
+int getpeername(int, void*, unsigned*);
+struct sockaddr_un { unsigned short family; char path[108]; };
+static void meet(const char* what, const struct sockaddr_un* a, unsigned len) {
+    char text[96], b[8] = {0};
+    const int l = socket(1, 1, 0), c = socket(1, 1, 0);
+    snprintf(text, sizeof text, "AF_UNIX: %s: bind, listen, connect", what);
+    const int up = bind(l, a, len) == 0 && listen(l, 4) == 0 && connect(c, a, len) == 0;
+    check(text, up, up ? 0 : strerror(*__errno()));
+    struct sockaddr_un from;
+    unsigned n = sizeof from;
+    const int s = accept(l, &from, &n);
+    snprintf(text, sizeof text, "AF_UNIX: %s: bytes, and who connected has no name", what);
+    check(text, s >= 0 && n == 2 && from.family == 1 && write(c, "unix", 4) == 4 && read(s, b, 8) == 4 && !strcmp(b, "unix"), 0);
+    n = sizeof from;
+    snprintf(text, sizeof text, "AF_UNIX: %s: the names as given", what);
+    check(text, getpeername(c, &from, &n) == 0 && n >= 3 && !memcmp(from.path, a->path, len - 2 < 20 ? len - 2 : 20) &&
+                    (n = sizeof from, getsockname(s, &from, &n)) == 0 && !memcmp(from.path, a->path, 12), 0);
+    unsigned cred[3] = {0};
+    n = sizeof cred;
+    snprintf(text, sizeof text, "AF_UNIX: %s: SO_PEERCRED", what);
+    check(text, getsockopt(s, 1, 17, cred, &n) == 0 && n == 12 && cred[0] == (unsigned)getpid(), 0);
+    const int second = socket(1, 1, 0);
+    snprintf(text, sizeof text, "AF_UNIX: %s: a name in use is EADDRINUSE", what);
+    check(text, bind(second, a, len) == -1 && *__errno() == 98, 0);
+    close(second), close(s), close(c), close(l);
+}
+static void test_unix_sockets(void) {
+    const int probe = socket(1, 1, 0);
+    if (probe < 0) {
+        printf("  [SKIP] AF_UNIX: this system has none (errno %d)\n", *__errno());
+        return;
+    }
+    struct sockaddr_un a = {1, "/data/local/tmp/meet.sock"};
+    check("AF_UNIX: nobody there is ENOENT", connect(probe, &a, sizeof a) == -1 && *__errno() == 2, 0);
+    mkdir("/data", 0700), mkdir("/data/local", 0700), mkdir("/data/local/tmp", 0700);
+    unlink(a.path);
+    meet("a path", &a, sizeof a);
+    unlink(a.path);
+    struct sockaddr_un b = {1, "\0winapk.test.name"};
+    check("AF_UNIX: an abstract name nobody has is ECONNREFUSED", connect(probe, &b, 20) == -1 && *__errno() == 111, 0);
+    meet("an abstract name", &b, 20);
+    meet("the same one again, once let go", &b, 20);
+    close(probe);
+}
+
+// fcntl's record locks within one process: its descriptors never meet, a wrong mode is EBADF. Another
+// process's are bionic_locks_other's, below, which bionic_test.cpp runs in one.
+ssize_t pread(int, void*, size_t, off_t);
+struct flock { short l_type, l_whence; long l_start, l_len; int l_pid; };
+static int record_lock(int fd, int cmd, int type, long start, long len, struct flock* out) {
+    struct flock l;
+    memset(&l, 0, sizeof l);
+    l.l_type = (short)type;
+    l.l_start = start;
+    l.l_len = len;
+    const int r = fcntl(fd, cmd, &l);
+    if (out) *out = l;
+    return r;
+}
+enum { GETLK = 5, SETLK = 6, SETLKW = 7, RD = 0, WR = 1, UN = 2 };
+static void test_record_locks(const char* dir) {
+    char path[512], buf[8] = {0};
+    snprintf(path, sizeof path, "%s/record.lock", dir);
+    int a = open(path, 01102, 0600), b = open(path, 02, 0), ro = open(path, 0, 0);
+    struct flock l;
+    check("fcntl locks: the files open", a >= 0 && b >= 0 && ro >= 0 && write(a, "locked!", 7) == 7, 0);
+    check("fcntl locks: one process's descriptors never meet",
+          record_lock(a, SETLK, WR, 0, 0, 0) == 0 && record_lock(b, SETLK, WR, 0, 10, 0) == 0 &&
+              record_lock(b, GETLK, WR, 0, 0, &l) == 0 && l.l_type == UN, 0);
+    check("fcntl locks: the bytes under one are read and written as before",
+          pread(ro, buf, 7, 0) == 7 && !memcmp(buf, "locked!", 7) && write(b, "L", 1) == 1, 0);
+    check("fcntl locks: a write lock wants a descriptor open for writing",
+          record_lock(ro, SETLK, WR, 0, 1, 0) == -1 && *__errno() == 9 && record_lock(ro, SETLK, RD, 0, 1, 0) == 0, 0);
+    check("fcntl locks: a range before the file is EINVAL",
+          record_lock(a, SETLK, WR, -1, 1, 0) == -1 && *__errno() == 22, 0);
+    check("fcntl locks: flock on the same file is another kind", flock(a, 2 | 4) == 0 && flock(a, 8) == 0, 0);
+    close(ro);
+    close(b);
+    close(a);
+}
+
+// Run by bionic_test.cpp: `step` 0-3 in the test's own process, 10-13 in a child of it, on one file.
+EXPORT int bionic_record_locks(const char* path, int step) {
+    static int fd = -1;
+    struct flock l;
+    if (fd < 0) fd = open(path, 0102, 0600);  // O_RDWR | O_CREAT
+    failures = 0;
+    switch (step) {
+        case 0:  // bytes 100-109 to write, but for 104; 200-299 to read
+            check("another process: the first one's locks",
+                  record_lock(fd, SETLK, WR, 100, 10, 0) == 0 && record_lock(fd, SETLK, UN, 104, 1, 0) == 0 &&
+                      record_lock(fd, SETLK, RD, 200, 100, 0) == 0, 0);
+            break;
+        case 10:
+            check("another process: a locked range is EAGAIN",
+                  record_lock(fd, SETLK, WR, 90, 20, 0) == -1 && *__errno() == 11 &&
+                      record_lock(fd, SETLK, RD, 109, 1, 0) == -1 && *__errno() == 11, 0);
+            check("another process: F_GETLK says so, and by which mode",
+                  record_lock(fd, GETLK, RD, 100, 1, &l) == 0 && l.l_type == WR &&
+                      record_lock(fd, GETLK, WR, 250, 0, &l) == 0 && l.l_type == RD &&
+                      record_lock(fd, GETLK, RD, 250, 0, &l) == 0 && l.l_type == UN, 0);
+            check("another process: the byte unlocked in the middle, one past the end, a shared read",
+                  record_lock(fd, SETLK, WR, 104, 1, 0) == 0 && record_lock(fd, SETLK, WR, 110, 1, 0) == 0 &&
+                      record_lock(fd, SETLK, RD, 299, 1, 0) == 0, 0);
+            break;
+        case 1:
+            check("the first process: what the other took is its",
+                  record_lock(fd, SETLK, WR, 104, 1, 0) == -1 && *__errno() == 11 &&
+                      record_lock(fd, SETLK, WR, 200, 100, 0) == -1 && *__errno() == 11 &&
+                      record_lock(fd, SETLK, WR, 200, 99, 0) == 0, 0);
+            break;
+        case 11:  // the other process lets go while this waits
+            check("another process: F_SETLKW waits for the lock", record_lock(fd, SETLKW, WR, 100, 4, 0) == 0, 0);
+            break;
+        case 2: {  // any descriptor's close drops them all
+            const int again = open(path, 0, 0);
+            check("the first process: a close of another descriptor lets go", again >= 0 && close(again) == 0, 0);
+            break;
+        }
+        case 3:
+            check("the first process: the other's end lets go of its locks",
+                  record_lock(fd, SETLK, WR, 0, 0, 0) == 0 && close(fd) == 0, 0);
+            break;
+    }
+    return failures;
+}
+
+// inotify over real files: create, write, rename, delete, a directory, one file alone, and the watch's end.
+struct inotify_event { int wd; unsigned mask, cookie, len; char name[]; };
+int inotify_init1(int);
+int inotify_add_watch(int, const char*, unsigned);
+int inotify_rm_watch(int, int);
+int rmdir(const char*);
+int rename(const char*, const char*);
+static char watch_buf[8192];
+static ssize_t watch_have, watch_at;
+// The next event whose mask has one of `want`, skipping others; 0 after 3 s without one.
+static struct inotify_event* next_event(int fd, unsigned want) {
+    for (int waits = 0; waits < 30;) {
+        if (watch_at >= watch_have) {
+            struct pollfd p = {fd, 1, 0};
+            if (poll(&p, 1, 100) == 0) {
+                ++waits;
+                continue;
+            }
+            watch_have = read(fd, watch_buf, sizeof watch_buf);
+            watch_at = 0;
+            if (watch_have <= 0) return 0;
+        }
+        struct inotify_event* e = (struct inotify_event*)(watch_buf + watch_at);
+        watch_at += 16 + e->len;
+        if (e->mask & want) return e;
+    }
+    return 0;
+}
+static void test_inotify(const char* dir) {
+    char folder[512], path[512], other[512], sub[512];
+    snprintf(folder, sizeof folder, "%s/watched", dir);
+    snprintf(path, sizeof path, "%s/a.txt", folder);
+    snprintf(other, sizeof other, "%s/b.txt", folder);
+    snprintf(sub, sizeof sub, "%s/sub", folder);
+    mkdir(folder, 0700);
+    unlink(path), unlink(other), rmdir(sub);
+    const int fd = inotify_init1(04000);  // IN_NONBLOCK
+    check("inotify: a flag it does not know is EINVAL", inotify_init1(1) == -1 && *__errno() == 22, 0);
+    check("inotify: nothing yet is EAGAIN", fd > 2 && read(fd, watch_buf, sizeof watch_buf) == -1 && *__errno() == 11, 0);
+    check("inotify: no such file is ENOENT", inotify_add_watch(fd, "/no/such", 0xfff) == -1 && *__errno() == 2, 0);
+    const int wd = inotify_add_watch(fd, folder, 0xfff);
+    check("inotify: a watch, and the same one again", wd > 0 && inotify_add_watch(fd, folder, 0xfff) == wd, 0);
+    int f = open(path, 0101, 0600);
+    struct inotify_event* e = next_event(fd, 0x100);
+    check("inotify: IN_CREATE with the name", e && e->wd == wd && !strcmp(e->name, "a.txt") && e->len % 16 == 0, 0);
+    check("inotify: a written file is closed", write(f, "x", 1) == 1 && close(f) == 0, 0);
+    e = next_event(fd, 0x8);
+    check("inotify: IN_CLOSE_WRITE", e && !strcmp(e->name, "a.txt"), 0);
+    rename(path, other);
+    e = next_event(fd, 0x40);
+    const unsigned cookie = e ? e->cookie : 0;
+    check("inotify: IN_MOVED_FROM", e && !strcmp(e->name, "a.txt") && cookie, 0);
+    e = next_event(fd, 0x80);
+    check("inotify: IN_MOVED_TO with its cookie", e && !strcmp(e->name, "b.txt") && e->cookie == cookie, 0);
+    const int alone = inotify_add_watch(fd, other, 0x2 | 0x400);
+    f = open(other, 02001, 0);  // O_WRONLY | O_APPEND
+    write(f, "more", 4);
+    close(f);
+    do e = next_event(fd, 0x2);
+    while (e && e->wd != alone);
+    check("inotify: IN_MODIFY of a watched file, with no name", alone > wd && e && e->len == 0, 0);
+    unlink(other);
+    int self = 0, ignored = 0, deleted = 0;
+    while ((!self || !ignored || !deleted) && (e = next_event(fd, 0x8600))) {
+        if (e->wd == alone && (e->mask & 0x400)) self = 1;
+        if (e->wd == alone && (e->mask & 0x8000)) ignored = self;
+        if (e->wd == wd && (e->mask & 0x200)) deleted = !strcmp(e->name, "b.txt");
+    }
+    check("inotify: IN_DELETE, and IN_DELETE_SELF then IN_IGNORED", self && ignored && deleted, 0);
+    check("inotify: the ended watch is gone", inotify_rm_watch(fd, alone) == -1 && *__errno() == 22, 0);
+    mkdir(sub, 0700);
+    e = next_event(fd, 0x100);
+    check("inotify: a directory has IN_ISDIR", e && (e->mask & 0x40000000) && !strcmp(e->name, "sub"), 0);
+    rmdir(sub);
+    e = next_event(fd, 0x200);
+    check("inotify: a deleted one too", e && (e->mask & 0x40000000) && !strcmp(e->name, "sub"), 0);
+    check("inotify: inotify_rm_watch", inotify_rm_watch(fd, wd) == 0 && (e = next_event(fd, 0x8000)) && e->wd == wd, 0);
+    inotify_add_watch(fd, folder, 0x100);
+    check("inotify: close with a watch on", close(fd) == 0, 0);
+    rmdir(folder);
+}
+
+// signalfd: a blocked signal, the thread's and the process's, read as an event; poll on it.
+int signalfd(int, const unsigned long*, int);
+static void* kill_later(void* unused) {
+    usleep(60000);
+    kill(getpid(), 12);
+    return unused;
+}
+static void test_signalfd(void) {
+    const unsigned long set = 1ul << 9 | 1ul << 11;  // SIGUSR1, SIGUSR2
+    unsigned long old = 0;
+    unsigned info[64] = {0};
+    sigprocmask(0, &set, &old);
+    const int fd = signalfd(-1, &set, 04000);
+    struct pollfd p = {fd, 1, 0};
+    check("signalfd: none waits", fd > 2 && poll(&p, 1, 0) == 0 && read(fd, info, 128) == -1 && *__errno() == 11, 0);
+    check("signalfd: a buffer too small is EINVAL", read(fd, info, 127) == -1 && *__errno() == 22, 0);
+    raise(10);
+    sigqueue(getpid(), 12, 77);
+    check("signalfd: two signals, the lower one first, with their values",
+          poll(&p, 1, 1000) == 1 && read(fd, info, 256) == 256 && info[0] == 10 && info[32] == 12 &&
+              (int)info[34] == -1 && info[35] == (unsigned)getpid() && info[43] == 77 && poll(&p, 1, 0) == 0, 0);
+    pthread_t t;
+    pthread_create(&t, 0, kill_later, 0);
+    check("signalfd: kill() ends the poll", poll(&p, 1, 5000) == 1 && read(fd, info, 128) == 128 && info[0] == 12, 0);
+    pthread_join(t, 0);
+    check("signalfd: a descriptor that is not one is EINVAL", signalfd(-1, &set, 1) == -1 && *__errno() == 22, 0);
+    close(fd);
+    sigprocmask(2, &old, 0);
+}
+
+// splice, tee, vmsplice and copy_file_range move the bytes; what a full pipe did not take stays.
+ssize_t splice(int, off_t*, int, off_t*, size_t, unsigned);
+ssize_t tee(int, int, size_t, unsigned);
+ssize_t vmsplice(int, const struct iovec*, size_t, unsigned);
+ssize_t copy_file_range(int, off_t*, int, off_t*, size_t, unsigned);
+static void test_splice(const char* dir) {
+    char path[512], other[512], buf[64] = {0};
+    int a[2], b[2];
+    snprintf(path, sizeof path, "%s/splice_a", dir);
+    snprintf(other, sizeof other, "%s/splice_b", dir);
+    int in = open(path, 01102, 0600), out = open(other, 01102, 0600);
+    pipe(a), pipe(b);
+    write(in, "0123456789", 10);
+    off_t at = 2, to = 4;
+    check("splice: a file's bytes to a pipe from an offset", splice(in, &at, a[1], 0, 5, 0) == 5 && at == 7, 0);
+    check("tee: copied to another pipe, and still there",
+          tee(a[0], b[1], 64, 0) == 5 && read(b[0], buf, 64) == 5 && !memcmp(buf, "23456", 5), 0);
+    check("splice: the pipe's to a file at an offset",
+          splice(a[0], 0, out, &to, 64, 0) == 5 && to == 9 && pread(out, buf, 64, 0) == 9 && !memcmp(buf + 4, "23456", 5), 0);
+    check("splice: an empty pipe with SPLICE_F_NONBLOCK is EAGAIN",
+          splice(a[0], 0, out, 0, 64, 2) == -1 && *__errno() == 11, 0);
+    check("splice: no pipe is EINVAL, an offset of a pipe ESPIPE",
+          splice(in, 0, out, 0, 1, 0) == -1 && *__errno() == 22 && splice(in, 0, a[1], &at, 1, 0) == -1 && *__errno() == 29, 0);
+    struct iovec v[2] = {{"hello ", 6}, {"world", 5}};
+    check("vmsplice: memory to a pipe", vmsplice(a[1], v, 2, 0) == 11 && read(a[0], buf, 64) == 11 &&
+                                            !memcmp(buf, "hello world", 11), 0);
+    at = 1, to = 0;
+    check("copy_file_range", copy_file_range(in, &at, out, &to, 100, 0) == 9 && at == 10 && to == 9 &&
+                                 pread(out, buf, 64, 0) == 9 && !memcmp(buf, "123456789", 9), 0);
+    close(a[0]), close(a[1]), close(b[0]), close(b[1]), close(in), close(out);
+}
+
+// glob and nftw over real directories (Bionic's own tests, bionictests/, have the rest).
+typedef struct { size_t gl_pathc, gl_matchc, gl_offs; int gl_flags; char** gl_pathv; void* gl_functions[6]; } glob_t;
+int glob(const char*, int, int (*)(const char*, int), glob_t*);
+void globfree(glob_t*);
+struct FTW { int base, level; };
+int nftw(const char*, int (*)(const char*, const struct stat*, int, struct FTW*), int, int);
+static int walk_files, walk_dirs, walk_deep, walk_stop;
+static int walked(const char* path, const struct stat* st, int kind, struct FTW* at) {
+    if (kind == 0 && st->mode >> 12 == 010 && !strcmp(path + at->base, "x1.txt")) ++walk_files;
+    if (kind == 3) ++walk_dirs;  // FTW_DP
+    if (at->level > walk_deep) walk_deep = at->level;
+    return walk_stop;
+}
+static void test_glob_and_nftw(const char* host_dir) {
+    char path[512], want[512], dir[400];
+    // A pattern's backslash quotes what follows it: the host's path with Android's separators.
+    snprintf(dir, sizeof dir, "%s", host_dir);
+    for (char* p = dir; *p; ++p)
+        if (*p == '\\') *p = '/';
+    const char* names[] = {"globbed/x1.txt", "globbed/x2.txt", "globbed/.x3.txt", "globbed/deep/x1.txt"};
+    snprintf(path, sizeof path, "%s/globbed", dir);
+    mkdir(path, 0700);
+    snprintf(path, sizeof path, "%s/globbed/deep", dir);
+    mkdir(path, 0700);
+    for (int i = 0; i < 4; ++i) {
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        close(open(path, 0101, 0600));
+    }
+    glob_t g;
+    memset(&g, 0, sizeof g);
+    snprintf(path, sizeof path, "%s/globbed/x?.txt", dir);
+    snprintf(want, sizeof want, "%s/globbed/x1.txt", dir);
+    check("glob: x?.txt, sorted", glob(path, 0, 0, &g) == 0 && g.gl_pathc == 2 && !strcmp(g.gl_pathv[0], want) &&
+                                       !g.gl_pathv[2], 0);
+    globfree(&g);
+    snprintf(path, sizeof path, "%s/globbed/{*/x[!2].txt,x2*}", dir);
+    check("glob: GLOB_BRACE, a pattern over directories",
+          glob(path, 0x80, 0, &g) == 0 && g.gl_pathc == 2 && strstr(g.gl_pathv[0], "deep/x1.txt") &&
+              strstr(g.gl_pathv[1], "globbed/x2.txt"), 0);
+    globfree(&g);
+    check("glob: nothing is GLOB_NOMATCH", glob("/no/such*", 0, 0, &g) == -3 && g.gl_pathc == 0, 0);
+    snprintf(path, sizeof path, "%s/globbed", dir);
+    check("nftw: FTW_DEPTH, both files and both directories",
+          nftw(path, walked, 8, 4) == 0 && walk_files == 2 && walk_dirs == 2 && walk_deep == 2, 0);
+    walk_stop = 42;
+    check("nftw: the callback's answer ends it", nftw(path, walked, 8, 0) == 42, 0);
+    check("nftw: no such directory is ENOENT", nftw("/no/such", walked, 8, 0) == -1 && *__errno() == 2, 0);
+}
+
+// A file's mode and owner, as Windows can keep them: owner-write is the read-only attribute
+// (chmod, fchmod, fchmodat), stat reads 0660 or 0440 back and the app's uid as owner, a chown
+// to anyone else is EPERM, and unlink and rename take a read-only file as any other (Linux looks
+// only at the directory). java.nio's posix view gives the same (PosixFileAttributesTest.java).
+int chmod(const char*, unsigned);
+int fchmod(int, unsigned);
+int fchmodat(int, const char*, unsigned, int);
+int chown(const char*, unsigned, unsigned);
+int fchown(int, unsigned, unsigned);
+int rename(const char*, const char*);
+unsigned getuid(void);
+unsigned getgid(void);
+static void test_file_modes(const char* dir) {
+    char path[512], other[512];
+    struct stat st;
+    snprintf(path, sizeof path, "%s/mode_a.txt", dir);
+    snprintf(other, sizeof other, "%s/mode_b.txt", dir);
+    unlink(path);
+    unlink(other);
+    int fd = open(path, 0x41 | 0x200, 0644);  // O_WRONLY | O_CREAT | O_TRUNC
+    check("a file to chmod is created", fd >= 0, why(fd >= 0));
+    if (fd < 0) return;
+    write(fd, "abc", 3);
+    check("a new file is 0100660, owned by the app's uid",
+          stat(path, &st) == 0 && st.mode == 0100660 && st.uid == getuid() && st.gid == getgid(), 0);
+    check("chmod 0644 keeps it writable", chmod(path, 0644) == 0 && stat(path, &st) == 0 && st.mode == 0100660, 0);
+    check("chmod 0444 makes it read-only: 0100440", chmod(path, 0444) == 0 && stat(path, &st) == 0 && st.mode == 0100440, 0);
+    int ro = open(path, 0x1, 0);  // O_WRONLY
+    check("a read-only file does not open for writing: EACCES", ro == -1 && *__errno() == 13, 0);
+    if (ro >= 0) close(ro);
+    check("fchmod 0600 makes it writable again", fchmod(fd, 0600) == 0 && stat(path, &st) == 0 && st.mode == 0100660, 0);
+    check("fchmodat 0400 makes it read-only", fchmodat(-100, path, 0400, 0) == 0 && stat(path, &st) == 0 && st.mode == 0100440, 0);
+    close(fd);
+    check("chown to the app's own uid succeeds", chown(path, getuid(), getgid()) == 0 && chown(path, -1, -1) == 0, 0);
+    check("chown to another uid: EPERM", chown(path, 0, 0) == -1 && *__errno() == 1, 0);
+    check("chown of a missing file: ENOENT", chown(other, getuid(), -1) == -1 && *__errno() == 2, 0);
+    check("chmod of a missing file: ENOENT", chmod(other, 0644) == -1 && *__errno() == 2, 0);
+    check("a directory's chmod is accepted and it stays 040771",
+          chmod(dir, 0500) == 0 && stat(dir, &st) == 0 && st.mode == 040771, 0);
+
+    // rename onto a read-only file replaces it, and unlink deletes one.
+    fd = open(other, 0x41 | 0x200, 0644);
+    if (fd >= 0) {
+        write(fd, "new", 3);
+        close(fd);
+    }
+    check("rename onto a read-only file replaces it", rename(other, path) == 0, 0);
+    check("the replaced file is the new one (writable)", stat(path, &st) == 0 && st.size == 3 && st.mode == 0100660, 0);
+    chmod(path, 0444);
+    check("unlink deletes a read-only file", unlink(path) == 0 && stat(path, &st) == -1 && *__errno() == 2,
+          why(stat(path, &st) == -1));
+}
+
+static void test_missing_forms(const char* dir) {
+    char b[512], path[512], other[512];
+    struct stat st;
+
+    // Files: the FORTIFY forms of pread/pwrite, vectors, sendfile, truncate, renameat.
+    snprintf(path, sizeof path, "%s/forms.bin", dir);
+    int fd = open(path, 01102, 0600);  // O_RDWR | O_CREAT | O_TRUNC
+    check("__pwrite_chk writes what it is given", fd >= 0 && __pwrite_chk(fd, "0123456789", 10, 0, 16) == 10,
+          why(fd >= 0));
+    memset(b, 0, sizeof b);
+    check("__pread_chk reads it back", __pread_chk(fd, b, 4, 3, sizeof b) == 4 && strcmp(b, "3456") == 0, b);
+    struct iovec out[3] = {{"ab", 2}, {"", 0}, {"cdef", 4}};
+    check("writev writes every buffer in one call", lseek(fd, 0, 2) == 10 && writev(fd, out, 3) == 6, 0);
+    char r1[4] = "", r2[8] = "";
+    struct iovec in[2] = {{r1, 3}, {r2, 7}};
+    lseek(fd, 8, 0);
+    check("readv fills the buffers in order and stops at the end",
+          readv(fd, in, 2) == 8 && memcmp(r1, "89a", 3) == 0 && memcmp(r2, "bcdef", 5) == 0, 0);
+    check("readv at the end of the file is 0", readv(fd, in, 2) == 0, 0);
+    check("pwritev / preadv work at an offset and leave the position",
+          pwritev(fd, out, 3, 2) == 6 && preadv(fd, in, 1, 2) == 3 && memcmp(r1, "abc", 3) == 0 &&
+              lseek(fd, 0, 1) == 16,
+          0);
+    int p[2] = {-1, -1};
+    pipe(p);
+    write(p[1], "xyz", 3);
+    in[0].len = 2;
+    check("readv on a pipe returns what is there", readv(p[0], in, 2) == 3 && r1[1] == 'y' && r2[0] == 'z', 0);
+    check("writev to a pipe", writev(p[1], out, 3) == 6 && read(p[0], b, 16) == 6 && memcmp(b, "abcdef", 6) == 0, 0);
+    off_t at = 2;  // the file holds "01abcdef89abcdef"
+    check("sendfile copies from an offset and moves it",
+          sendfile(p[1], fd, &at, 5) == 5 && at == 7 && read(p[0], b, 16) == 5 && memcmp(b, "abcde", 5) == 0, 0);
+    at = 14;
+    check("sendfile stops at the end of the file", sendfile(p[1], fd, &at, 100) == 2 && read(p[0], b, 16) == 2, 0);
+    close(fd);
+    check("truncate by path", truncate(path, 4) == 0 && stat(path, &st) == 0 && st.size == 4, 0);
+    snprintf(other, sizeof other, "%s/forms2.bin", dir);
+    check("renameat(AT_FDCWD) renames", renameat(-100, path, -100, other) == 0 && stat(other, &st) == 0 &&
+                                            stat(path, &st) != 0, 0);
+    put_file(path, "x");
+    check("renameat2(RENAME_NOREPLACE) refuses a taken name: EEXIST",
+          renameat2(-100, path, -100, other, 1) == -1 && *__errno() == 17 && stat(path, &st) == 0, 0);
+    unlink(path);
+    unlink(other);
+    check("__readlinkat_chk fails as readlinkat does", __readlinkat_chk(-100, path, b, 16, 16) == -1, 0);
+    check("__getcwd_chk", __getcwd_chk(b, sizeof b, sizeof b) == b && b[0] == '/', b);
+    check("symlink: EPERM, as on a file system without links", symlink(other, path) == -1 && *__errno() == 1, 0);
+
+    // Strings.
+    const char* abc = "abcabc";
+    char s8[8];
+    check("__memrchr_chk", __memrchr_chk(abc, 'b', 6, 7) == abc + 4, 0);
+    check("__mempcpy_chk returns the end of the copy",
+          __mempcpy_chk(s8, "xy", 3, sizeof s8) == s8 + 3 && strcmp(s8, "xy") == 0, 0);
+    memset(s8, 'z', sizeof s8);
+    check("__stpncpy_chk pads and returns the terminator",
+          __stpncpy_chk(s8, "ab", 6, sizeof s8) == s8 + 2 && s8[5] == 0 && s8[6] == 'z', 0);
+    check("__stpncpy_chk2 without room for a terminator returns the end",
+          __stpncpy_chk2(s8, "abcdef", 4, sizeof s8, 7) == s8 + 4 && memcmp(s8, "abcd", 4) == 0, 0);
+    check("memccpy stops after the byte, or answers null",
+          memccpy(s8, "a,b", ',', 3) == s8 + 2 && memccpy(s8, "abc", ',', 3) == 0, 0);
+
+    // Waits: each takes its timeout, where the stub's 0 came back at once.
+    struct pollfd pf = {p[0], 1, 0};
+    long t0 = ms_now(1);
+    check("__poll_chk waits out its timeout on an empty pipe",
+          __poll_chk(&pf, 1, 50, sizeof pf) == 0 && ms_now(1) - t0 >= 40, 0);
+    const struct timespec fifty = {0, 50000000};
+    t0 = ms_now(1);
+    check("__ppoll_chk too", __ppoll_chk(&pf, 1, &fifty, 0, sizeof pf) == 0 && ms_now(1) - t0 >= 40, 0);
+    const int ep = epoll_create1(0);
+    struct epoll_event ev = {1, 0}, got;
+    epoll_ctl(ep, 1, p[0], &ev);
+    t0 = ms_now(1);
+    check("epoll_pwait2 waits out its timespec", epoll_pwait2(ep, &got, 1, &fifty, 0) == 0 && ms_now(1) - t0 >= 40,
+          0);
+    write(p[1], "!", 1);
+    check("epoll_pwait2 reports the pipe once it is written", epoll_pwait2(ep, &got, 1, &fifty, 0) == 1, 0);
+    close(ep);
+    close(p[0]);
+    close(p[1]);
+
+    // Directories.
+    snprintf(path, sizeof path, "%s/forms_dir", dir);
+    mkdir(path, 0700);
+    static const char* const kNames[] = {"b.txt", "a.txt", "c.dat"};
+    for (int i = 0; i < 3; ++i) {
+        snprintf(other, sizeof other, "%s/%s", path, kNames[i]);
+        put_file(other, "x");
+    }
+    DIR* d = opendir(path);
+    struct dirent entry, *res = &entry;
+    int seen = 0, rounds = 0;
+    while (d && rounds++ < 100 && readdir_r(d, &entry, &res) == 0 && res) seen += entry.d_name[0] != '.';
+    check("readdir_r ends with a null result", seen == 3 && res == 0, 0);
+    if (d) rewinddir(d);
+    seen = 0;
+    for (struct dirent* e; d && (e = readdir(d));) seen += e->d_name[0] != '.';
+    check("rewinddir starts the listing over", seen == 3, 0);
+    if (d) closedir(d);
+    struct dirent** list = 0;
+    const int n = scandir(path, &list, only_txt, alphasort);
+    check("scandir filters with the callback and sorts with alphasort",
+          n == 2 && strcmp(list[0]->d_name, "a.txt") == 0 && strcmp(list[1]->d_name, "b.txt") == 0, 0);
+    for (int i = 0; i < n; ++i) free(list[i]);
+    if (n >= 0) free(list);
+    for (int i = 0; i < 3; ++i) {
+        snprintf(other, sizeof other, "%s/%s", path, kNames[i]);
+        unlink(other);
+    }
+    rmdir(path);
+
+    snprintf(path, sizeof path, "%s/tmpXXXXXX.txt", dir);
+    fd = mkstemps(path, 4);
+    check("mkstemps keeps the suffix",
+          fd > 2 && strcmp(path + strlen(path) - 4, ".txt") == 0 && !strstr(path, "XXXXXX"), path);
+    write(fd, "q", 1);
+    close(fd);
+    FILE* f = fopen(path, "r");
+    check("getc_unlocked reads, then answers EOF", f && getc_unlocked(f) == 'q' && getc_unlocked(f) == -1, 0);
+    if (f) fclose(f);
+    unlink(path);
+
+    // What Win.apk cannot do fails as Linux reports it (and says so once in the log).
+    int pid = 0;
+    char* argv[] = {"sh", 0};
+    // No shell here: a device's /system/bin/sh is a file that does not exist (src/bionic/process.cpp).
+    check("posix_spawn of the shell: ENOENT", posix_spawn(&pid, "/system/bin/sh", 0, 0, argv, environ) == 2, 0);
+    check("execv of the shell returns -1 with ENOENT", execv("/system/bin/sh", argv) == -1 && *__errno() == 2, 0);
+    check("wait4 has no child: ECHILD", wait4(-1, 0, 0, 0) == -1 && *__errno() == 10, 0);
+    int master = 0, slave = 0;
+    check("openpty: ENOENT, there is no /dev/ptmx", openpty(&master, &slave, 0, 0, 0) == -1 && *__errno() == 2, 0);
+    // iconv as Bionic's: the Unicode encodings and ASCII; another encoding is EINVAL, not descriptor 0.
+    check("iconv_open of an encoding Bionic lacks: (iconv_t)-1 and EINVAL",
+          iconv_open("UTF-8", "EUC-JP") == (void*)-1 && *__errno() == 22, 0);
+    void* cd = iconv_open("UTF-8", "UTF-16LE");
+    char utf16[] = {'a', 0, (char)0xd0, 0x05, 0x3d, (char)0xd8, 0x00, (char)0xde};  // a, alef, U+1F600
+    char utf8[16] = {0};
+    char *from = utf16, *to = utf8;
+    size_t from_left = sizeof(utf16), to_left = sizeof(utf8);
+    check("iconv converts UTF-16LE to UTF-8",
+          cd != (void*)-1 && iconv(cd, &from, &from_left, &to, &to_left) == 0 && from_left == 0 && to_left == 9 &&
+              memcmp(utf8, "a\xd7\x90\xf0\x9f\x98\x80", 7) == 0, 0);
+    check("iconv_close", iconv_close(cd) == 0, 0);
+    // POSIX regular expressions: both grammars, the offsets of a match and of a subexpression.
+    struct { int magic; size_t nsub; const char* endp; void* guts; } re;
+    struct { long so, eo; } m[2];
+    check("regcomp of an extended expression", regcomp(&re, "b(c+)d", 1) == 0 && re.nsub == 1, 0);
+    check("regexec finds it and its subexpression",
+          regexec(&re, "abccd", 2, m, 0) == 0 && m[0].so == 1 && m[0].eo == 5 && m[1].so == 2 && m[1].eo == 4, 0);
+    check("regexec: no match is REG_NOMATCH", regexec(&re, "abd", 0, 0, 0) == 1, 0);
+    regfree(&re);
+    check("regcomp of a basic expression, where + is a plain character",
+          regcomp(&re, "a+", 0) == 0 && regexec(&re, "a+", 0, 0, 0) == 0 && regexec(&re, "aa", 0, 0, 0) == 1, 0);
+    regfree(&re);
+    check("regcomp refuses an unbalanced parenthesis with REG_EPAREN", regcomp(&re, "(a", 1) == 8, 0);
+    // mremap: a private anonymous mapping grows (in place or moved, with its bytes), shrinks in place, and
+    // moves to a fixed address; an address off a page is EINVAL.
+    {
+        char* m = (char*)mmap(0, 65536, 3, 0x22, -1, 0);
+        int ok = m != (char*)-1;
+        if (ok) {
+            m[0] = 'a';
+            m[65535] = 'z';
+            char* g = (char*)mremap(m, 65536, 3 * 65536, 1);
+            ok = g != (char*)-1 && g[0] == 'a' && g[65535] == 'z';
+            if (ok) {
+                g[3 * 65536 - 1] = 'q';
+                ok = mremap(g, 3 * 65536, 4096, 0) == g && g[0] == 'a';
+                char* dest = (char*)mmap(0, 65536, 0, 0x22, -1, 0);  // a reservation to move into
+                char* f = dest == (char*)-1 ? (char*)-1 : (char*)mremap(g, 4096, 8192, 3, dest);
+                ok = ok && f == dest && f[0] == 'a';
+                if (f != (char*)-1) munmap(f, 65536);
+                else munmap(g, 4096);
+            } else {
+                munmap(m, 65536);
+            }
+        }
+        check("mremap grows, shrinks and moves a private mapping with its bytes", ok, 0);
+        check("mremap of an address off a page: EINVAL", mremap(b + 1, 4096, 8192, 1) == (void*)-1 && *__errno() == 22, 0);
+    }
+    // The mlock family, mincore, priorities and the raw signal calls, by the shim's own conventions.
+    {
+        char* m = (char*)mmap(0, 65536, 3, 0x22, -1, 0);
+        unsigned char vec[16] = {0};
+        m[0] = 1;
+        check("mlock and munlock pin and release a mapped range", mlock(m, 8192) == 0 && munlock(m, 8192) == 0, 0);
+        check("mlockall: ENOMEM, as over the lock limit", mlockall(1) == -1 && *__errno() == 12, 0);
+        check("mlockall with no flags: EINVAL", mlockall(0) == -1 && *__errno() == 22, 0);
+        check("mincore: the touched page is resident", mincore(m, 4096, vec) == 0 && vec[0] == 1, 0);
+        check("mincore of an unmapped range: ENOMEM", munmap(m, 65536) == 0 && mincore(m, 4096, vec) == -1 &&
+                  *__errno() == 12, 0);
+        check("setpriority/getpriority keep the calling thread's nice value",
+              setpriority(0, 0, 10) == 0 && getpriority(0, 0) == 10 && setpriority(0, 0, -4) == 0 &&
+                  getpriority(0, 0) == -4 && setpriority(0, 0, 0) == 0 && getpriority(0, 0) == 0, 0);
+        check("getpriority with a bad 'which': EINVAL", getpriority(7, 0) == -1 && *__errno() == 22, 0);
+        struct { void* handler; unsigned long flags; void* restorer; unsigned long mask; } ka = {(void*)1, 0, 0, 0},
+                                                                                            ko = {0, 0, 0, 0};
+        check("syscall(rt_sigaction) takes the kernel's struct",
+              syscall(13, 12L, &ka, 0L, 8L) == 0 && syscall(13, 12L, 0L, &ko, 8L) == 0 && ko.handler == (void*)1 &&
+                  syscall(13, 12L, 0L, &ko, 16L) == -1 && *__errno() == 22, 0);
+        ka.handler = 0;
+        syscall(13, 12L, &ka, 0L, 8L);
+        unsigned long cur = 0;
+        check("syscall(rt_sigprocmask) reads the thread's mask", syscall(14, 0L, 0L, &cur, 8L) == 0, 0);
+        check("syscall(set_tid_address) returns the caller's tid", syscall(218, 0L) == gettid(), 0);
+    }
+    void* host = b;
+    int herr = 0;
+    struct hostent_g { char* name; char** aliases; int addrtype, length; char** addrs; } he, *found = 0;
+    check("gethostbyname_r resolves a numeric address without a lookup",
+          gethostbyname_r("10.1.2.3", &he, path, sizeof path, &host, &herr) == 0 && host == (void*)&he && herr == 0 &&
+              he.addrtype == 2 && he.length == 4 && he.addrs[0] && he.addrs[1] == 0 &&
+              memcmp(he.addrs[0], "\x0a\x01\x02\x03", 4) == 0 && he.aliases && he.aliases[0] == 0 &&
+              strcmp(he.name, "10.1.2.3") == 0, 0);
+    check("gethostbyname_r in a buffer too small: ERANGE, NETDB_INTERNAL",
+          gethostbyname_r("10.1.2.3", &he, path, 8, &host, &herr) == 34 && host == 0 && herr == -1, 0);
+    found = (struct hostent_g*)gethostbyname("localhost");
+    check("gethostbyname(\"localhost\") is the loopback address",
+          found && found->addrtype == 2 && found->length == 4 && found->addrs[0] &&
+              (unsigned char)found->addrs[0][0] == 127, 0);
+    found = (struct hostent_g*)gethostbyname2("::1", 10);
+    check("gethostbyname2(AF_INET6) gives 16 bytes", found && found->addrtype == 10 && found->length == 16 &&
+                                                         found->addrs[0][15] == 1, 0);
+    check("gethostbyname2 for a family that has no hosts fails and sets h_errno: NO_RECOVERY",
+          gethostbyname2("10.1.2.3", 7) == 0 && *__get_h_errno() == 3, 0);
+
+    // Signals waited for, not handled.
+    const unsigned long usr1 = 1ul << 9;  // SIGUSR1 is 10
+    sigprocmask(0, &usr1, 0);             // SIG_BLOCK
+    t0 = ms_now(1);
+    check("sigtimedwait times out with EAGAIN",
+          sigtimedwait(&usr1, 0, &fifty) == -1 && *__errno() == 11 && ms_now(1) - t0 >= 40, 0);
+    raise(10);
+    int sig = 0;
+    check("sigwait takes the pending signal", sigwait(&usr1, &sig) == 0 && sig == 10, 0);
+    raise(10);
+    check("sigtimedwait takes it too", sigtimedwait(&usr1, 0, &fifty) == 10, 0);
+    sigprocmask(1, &usr1, 0);  // SIG_UNBLOCK: nothing is left pending
+
+    // Of a real-time signal every one that was sent waits, in order; of another, one.
+    const unsigned long rt = 1ul << 49 | usr1;  // signal 50
+    guest_siginfo sent = {0};
+    sigprocmask(0, &rt, 0);
+    for (int i = 1; i <= 5; ++i) sigqueue(getpid(), 50, i), sigqueue(getpid(), 10, i);
+    int in_order = sigtimedwait(&usr1, &sent, &fifty) == 10 && *(long*)((char*)&sent + 24) == 1 &&
+                   sigtimedwait(&usr1, &sent, &fifty) == -1;
+    for (int i = 1; i <= 3; ++i) {
+        in_order &= sigtimedwait(&rt, &sent, &fifty) == 50 && *(long*)((char*)&sent + 24) == i;
+    }
+    check("sigtimedwait takes a real-time signal as often as it was sent, in order", in_order, 0);
+    struct guest_sigaction on_rt = {4, 0, (void*)on_timer, 0, 0}, was;  // SA_SIGINFO
+    sigaction(50, &on_rt, &was);
+    g_timer_hits = 0;
+    sigprocmask(1, &rt, 0);
+    check("... and unblocking it runs the handler for each of the rest", g_timer_hits == 2 && g_timer_value == 5, 0);
+    sigaction(50, &was, 0);
+
+    // Locks with a deadline, and the spin lock.
+    long spin = 7;
+    check("pthread_spin_lock holds the lock: trylock is EBUSY until unlock",
+          pthread_spin_init(&spin, 0) == 0 && pthread_spin_lock(&spin) == 0 && pthread_spin_trylock(&spin) == 16 &&
+              pthread_spin_unlock(&spin) == 0 && pthread_spin_trylock(&spin) == 0,
+          0);
+    static pthread_mutex_t mu;
+    pthread_mutex_lock(&mu);
+    struct timespec deadline = in_ms(50);
+    t0 = ms_now(1);
+    check("pthread_mutex_clocklock times out on a held mutex",
+          pthread_mutex_clocklock(&mu, 1, &deadline) == 110 && ms_now(1) - t0 >= 40, 0);
+    pthread_mutex_unlock(&mu);
+    deadline = in_ms(50);
+    check("pthread_mutex_clocklock takes a free one", pthread_mutex_clocklock(&mu, 1, &deadline) == 0, 0);
+    pthread_mutex_unlock(&mu);
+    sem_t sem;
+    sem_init(&sem, 0, 0);
+    deadline = in_ms(50);
+    t0 = ms_now(1);
+    check("sem_clockwait times out on an empty semaphore: ETIMEDOUT",
+          sem_clockwait(&sem, 1, &deadline) == -1 && *__errno() == 110 && ms_now(1) - t0 >= 40, 0);
+    sem_post(&sem);
+    deadline = in_ms(50);
+    check("sem_clockwait takes a posted one", sem_clockwait(&sem, 1, &deadline) == 0, 0);
+
+    // A flag Linux does not know is EINVAL: how a caller probes for the call (Chromium's mojo passes ~0
+    // to both and CHECKs that they failed).
+    check("memfd_create and eventfd refuse flags Linux does not know: EINVAL",
+          memfd_create("", ~0u) == -1 && *__errno() == 22 && eventfd(0, ~0) == -1 && *__errno() == 22, 0);
+    fd = ASharedMemory_create(0, 4096);  // the name is optional
+    check("ASharedMemory_create with no name still makes a region", fd > 2, 0);
+    if (fd > 2) close(fd);
+    fd = ASharedMemory_create("region", 8192);
+    char* shared = fd > 2 ? mmap(0, 8192, 3, 1, fd, 0) : (char*)-1;  // PROT_READ | PROT_WRITE, MAP_SHARED
+    check("ASharedMemory_create gives a region of the size asked, to map",
+          fd > 2 && ASharedMemory_getSize(fd) == 8192 && shared != (char*)-1 && (shared[8191] = 'm') == 'm', 0);
+    if (shared != (char*)-1) munmap(shared, 8192);
+    // The ashmem driver's answers for the region (Chrome's SharedMemoryRegionGetProtectionFlags): its
+    // protection mask, which ASharedMemory_setProt and ASHMEM_SET_PROT_MASK only narrow, its size,
+    // pinning; a dup'd descriptor is the same region. A plain file is no region: ENOTTY.
+    {
+        const int dup_fd = fd > 2 ? dup(fd) : -1;
+        const int seals0 = fd > 2 ? fcntl(fd, 1034) : -1;                   // F_GET_SEALS
+        const int prot0 = fd > 2 ? ioctl(fd, 0x7706, 0) : -1;               // ASHMEM_GET_PROT_MASK
+        const int size = fd > 2 ? ioctl(fd, 0x7704, 0) : -1;                // ASHMEM_GET_SIZE
+        const int narrowed = fd > 2 ? ASharedMemory_setProt(fd, 1) : -1;    // PROT_READ
+        const int prot1 = dup_fd > 2 ? ioctl(dup_fd, 0x7706, 0) : -1;
+        const int seals1 = dup_fd > 2 ? fcntl(dup_fd, 1034) : -1;
+        const int widen = fd > 2 ? ioctl(fd, 0x40087705, (void*)3) : 0;    // ASHMEM_SET_PROT_MASK, rw
+        const int widen_errno = *__errno();
+        const int unpin = fd > 2 ? ioctl(fd, 0x40087708, 0) : -1;           // ASHMEM_UNPIN
+        check("an ASharedMemory region answers ashmem's protection mask, narrowed only, and its size",
+              prot0 == 7 && size == 8192 && narrowed == 0 && prot1 == 1 && widen == -1 && widen_errno == 22 &&
+              unpin == 0, 0);
+        // F_SEAL_GROW | F_SEAL_SHRINK, as Android 16's memfd regions; read-only adds F_SEAL_FUTURE_WRITE.
+        check("an ASharedMemory region is a memfd sealed to its size, F_SEAL_FUTURE_WRITE once read-only",
+              seals0 == 6 && seals1 == 0x16, 0);
+        if (dup_fd > 2) close(dup_fd);
+        char plain_path[1024];
+        snprintf(plain_path, sizeof plain_path, "%s/not_ashmem.bin", dir);
+        const int plain = open(plain_path, 0102, 0600);                      // O_RDWR | O_CREAT
+        check("ashmem's requests on a plain file: ENOTTY",
+              plain >= 0 && ioctl(plain, 0x7706, 0) == -1 && *__errno() == 25 &&
+              fcntl(plain, 1034) == -1 && *__errno() == 22, 0);
+        if (plain >= 0) close(plain);
+        unlink(plain_path);
+    }
+    // memfd's seals: F_SEAL_SEAL without MFD_ALLOW_SEALING; F_SEAL_FUTURE_WRITE takes write away.
+    {
+        const int sealed = memfd_create("sealed", 0);
+        const int open_fd = memfd_create("sealable", 2);                     // MFD_ALLOW_SEALING
+        check("a memfd without MFD_ALLOW_SEALING is sealed against seals",
+              sealed >= 0 && fcntl(sealed, 1034) == 1 && fcntl(sealed, 1033, 0x10) == -1 && *__errno() == 1, 0);
+        check("F_SEAL_FUTURE_WRITE on a sealable memfd: in its seals, and write gone from its mask",
+              open_fd >= 0 && fcntl(open_fd, 1034) == 0 && fcntl(open_fd, 1033, 0x10) == 0 &&
+              fcntl(open_fd, 1034) == 0x10 && ioctl(open_fd, 0x7706, 0) == 5, 0);
+        if (sealed >= 0) close(sealed);
+        if (open_fd >= 0) close(open_fd);
+    }
+    // F_GETFL answers the access mode a file was opened with (Chrome's mojo ReadOnlyFile CHECKs
+    // (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY for a file it sends).
+    {
+        char mode_path[1024];
+        snprintf(mode_path, sizeof mode_path, "%s/access_mode.bin", dir);
+        const int rw = open(mode_path, 0102, 0600);                         // O_RDWR | O_CREAT
+        const int ro = open(mode_path, 0);                                  // O_RDONLY
+        const int wo = open(mode_path, 01);                                 // O_WRONLY
+        check("F_GETFL: O_RDONLY, O_WRONLY and O_RDWR as the file was opened",
+              rw >= 0 && ro >= 0 && wo >= 0 && (fcntl(ro, 3) & 3) == 0 && (fcntl(wo, 3) & 3) == 1 &&
+              (fcntl(rw, 3) & 3) == 2, 0);
+        if (rw >= 0) close(rw);
+        if (ro >= 0) close(ro);
+        if (wo >= 0) close(wo);
+        unlink(mode_path);
+    }
+    if (fd > 2) close(fd);
+    // A call the kernel writes its answer for fails with EFAULT on memory the process cannot write
+    // (Chrome's AssertMemoryIsReadOnly: getrlimit into a read-only page, then CHECK(errno == EFAULT)).
+    {
+        unsigned long long* page = mmap(0, 4096, 3, 0x22, -1, 0);           // MAP_PRIVATE | MAP_ANONYMOUS
+        const int ro = page != (void*)-1 && mprotect(page, 4096, 1) == 0 ? getrlimit(6, page) : 0;
+        const int ro_errno = *__errno();
+        const int rw = page != (void*)-1 && mprotect(page, 4096, 3) == 0 ? getrlimit(7, page) : -1;
+        check("getrlimit into a read-only page: EFAULT, not a crash; into a writable one: the limit",
+              ro == -1 && ro_errno == 14 && rw == 0 && page[0] == 8192, 0);
+        if (page != (void*)-1) munmap(page, 4096);
+    }
+
+    check_str("nl_langinfo(CODESET)", nl_langinfo(1), "UTF-8");
+    struct sysinfo si;
+    memset(&si, 0, sizeof si);
+    check("sysinfo reports memory", sysinfo(&si) == 0 && si.totalram > 0 && si.freeram <= si.totalram &&
+                                        si.mem_unit == 1, 0);
+}
+
+// What the apps most installed in Israel import that the shim did not have: each of these went to
+// the loader's missing-function stub, which returns 0.
+typedef struct { int quot, rem; } div_t;
+typedef struct { long quot, rem; } ldiv_t;
+div_t div(int, int);
+ldiv_t ldiv(long, long);
+ldiv_t lldiv(long, long);
+int ilogbf(float);
+char* strcasestr(const char*, const char*);
+char* asctime_r(const struct tm_g*, char*);
+char* ctime(const long*);
+struct rusage_g { long utime[2], stime[2], maxrss, rest[13]; };
+int getrusage(int, struct rusage_g*);
+long times(long*);
+int __sched_cpucount(size_t, const void*);
+int sched_setaffinity(int, size_t, const void*);
+int sched_getcpu(void);
+extern const char* __progname;
+const char* getprogname(void);
+extern const char* const sys_signame[];
+char* strsignal(int);
+int __system_property_foreach(void (*)(const void*, void*), void*);
+int __system_property_read(const void*, char*, char*);
+int pthread_key_delete(int);
+int utimensat(int, const char*, const struct timespec*, int);
+int futimens(int, const struct timespec*);
+int utimes(const char*, const long*);
+char* mkdtemp(char*);
+long ptrace(int, int, void*, void*);
+int fchmodat(int, const char*, unsigned, int);
+void openlog(const char*, int, int);
+void syslog(int, const char*, ...);
+int setlogmask(int);
+int __android_log_buf_write(int, int, const char*, const char*);
+int __android_log_buf_print(int, int, const char*, const char*, ...);
+struct mallinfo_g { size_t f[10]; };
+struct mallinfo_g mallinfo(void);
+
+static int props_seen, props_sdk;
+static void count_prop(const void* pi, void* cookie) {
+    char name[32], value[92];
+    __system_property_read(pi, name, value);
+    props_seen++;
+    if (strcmp(name, "ro.build.version.sdk") == 0 && atoi(value) > 0) props_sdk = 1;
+    *(int*)cookie += 1;
+}
+
+static void test_popular_imports(const char* dir) {
+    char b[512], path[512];
+    struct stat st;
+
+    const div_t d = div(-17, 5);
+    const ldiv_t l = ldiv(100000000007L, 10), ll = lldiv(-9000000000L, 7);
+    check("div / ldiv / lldiv give the quotient and the remainder",
+          d.quot == -3 && d.rem == -2 && l.quot == 10000000000L && l.rem == 7 && ll.quot == -1285714285L &&
+              ll.rem == -5, 0);
+    check("ilogbf", ilogbf(8.0f) == 3 && ilogbf(0.3f) == -2, 0);
+    const char* hay = "Content-Type: Text/HTML";
+    check("strcasestr finds without case, and says so when it does not",
+          strcasestr(hay, "text/html") == hay + 14 && strcasestr(hay, "") == hay && !strcasestr(hay, "json"), 0);
+
+    const long when = 86400L * 365 + 3723;  // 1971-01-01 01:02:03 UTC, a Friday
+    struct tm_g tm;
+    gmtime_r(&when, &tm);
+    check("asctime_r has the fixed form", asctime_r(&tm, b) == b && strcmp(b, "Fri Jan  1 01:02:03 1971\n") == 0, b);
+    const char* c = ctime(&when);
+    check("ctime is a date line of 25 characters", c && strlen(c) == 25 && c[24] == '\n', c);
+
+    struct rusage_g ru;
+    memset(&ru, 0xff, sizeof ru);
+    volatile double burn = 0;
+    for (int i = 0; i < 3000000; ++i) burn += i * 0.5;
+    check("getrusage fills the times and the peak memory",
+          getrusage(0, &ru) == 0 && ru.utime[0] >= 0 && ru.utime[1] >= 0 && ru.utime[1] < 1000000 &&
+              ru.maxrss > 1000 && ru.rest[12] == 0, 0);
+    check("getrusage refuses a `who` it does not know: EINVAL", getrusage(7, &ru) == -1 && *__errno() == 22, 0);
+    long tms[4] = {-1, -1, -1, -1};
+    check("times counts ticks and fills the struct", times(tms) > 0 && tms[0] >= 0 && tms[1] >= 0 && tms[2] == 0, 0);
+    const struct mallinfo_g mi = mallinfo();
+    check("mallinfo returns its struct", mi.f[0] == 0 && mi.f[9] == 0, 0);
+
+    unsigned long set[16];
+    memset(set, 0, sizeof set);
+    check("__sched_cpucount counts the processors sched_getaffinity names",
+          sched_getaffinity(0, sizeof set, set) == 0 && __sched_cpucount(sizeof set, set) >= 1, 0);
+    memset(set, 0, sizeof set);
+    set[0] = 0xf0f;
+    set[3] = 1;
+    check("__sched_cpucount counts bits", __sched_cpucount(sizeof set, set) == 9, 0);
+    check("sched_setaffinity is accepted, sched_getcpu names a processor",
+          sched_setaffinity(0, sizeof set, set) == 0 && sched_getcpu() >= 0, 0);
+
+    check("__progname and getprogname name the process",
+          __progname && strlen(__progname) > 0 && strcmp(getprogname(), __progname) == 0, __progname);
+    check("sys_signame and strsignal",
+          strcmp(sys_signame[11], "SEGV") == 0 && strcmp(strsignal(11), "Segmentation fault") == 0 &&
+              strstr(strsignal(41), "Real-time") && strstr(strsignal(99), "Unknown"), strsignal(11));
+    int cookie = 0;
+    props_seen = props_sdk = 0;
+    check("__system_property_foreach visits every property",
+          __system_property_foreach(count_prop, &cookie) == 0 && props_seen >= 5 && cookie == props_seen &&
+              props_sdk, 0);
+
+    snprintf(path, sizeof path, "%s/times.bin", dir);
+    put_file(path, "x");
+    const struct timespec ts[2] = {{1000000000, 0}, {1234567890, 500000000}};
+    check("utimensat sets the modification time", utimensat(-100, path, ts, 0) == 0 && stat(path, &st) == 0 &&
+                                                      st.mtime == 1234567890, 0);
+    const struct timespec keep[2] = {{0, (1 << 30) - 2}, {0, (1 << 30) - 2}};  // UTIME_OMIT
+    check("UTIME_OMIT leaves it", utimensat(-100, path, keep, 0) == 0 && stat(path, &st) == 0 &&
+                                      st.mtime == 1234567890, 0);
+    const long tv[4] = {1100000000, 0, 1111111111, 0};
+    check("utimes takes microseconds", utimes(path, tv) == 0 && stat(path, &st) == 0 && st.mtime == 1111111111, 0);
+    const int fd = open(path, 2, 0);
+    const struct timespec ts2[2] = {{1200000000, 0}, {1222222222, 0}};
+    check("futimens sets it through a descriptor", fd >= 0 && futimens(fd, ts2) == 0, 0);
+    close(fd);
+    check("and stat sees it", stat(path, &st) == 0 && st.mtime == 1222222222, 0);
+    check("utimensat(NULL times) is now", utimensat(-100, path, 0, 0) == 0 && stat(path, &st) == 0 &&
+                                              st.mtime > 1700000000, 0);
+    snprintf(path, sizeof path, "%s/nothing-here", dir);
+    check("utimensat on a missing file: ENOENT", utimensat(-100, path, ts, 0) == -1 && *__errno() == 2, 0);
+
+    snprintf(path, sizeof path, "%s/tmpdirXXXXXX", dir);
+    snprintf(b, sizeof b, "%s", path);
+    check("mkdtemp makes a directory and names it",
+          mkdtemp(path) == path && strcmp(path, b) != 0 && stat(path, &st) == 0 && (st.mode & 0170000) == 0040000,
+          path);
+    snprintf(path, sizeof path, "%s/tmpdir", dir);
+    check("mkdtemp refuses a template without XXXXXX: EINVAL", mkdtemp(path) == 0 && *__errno() == 22, 0);
+
+    // A deleted key's slot is used again: the value set under the old key is not the new key's
+    // (LMDB keeps its reader slot in a key, and found a closed environment's).
+    int k1 = -1, k2 = -1, slots[8], reused = 0;
+    pthread_key_create(&k1, 0);
+    pthread_setspecific(k1, b);
+    pthread_key_delete(k1);
+    for (int i = 0; i < 8; ++i) {
+        pthread_key_create(&slots[i], 0);
+        if (slots[i] == k1) k2 = slots[i], reused = pthread_getspecific(slots[i]) == 0;
+    }
+    check("a key made in a deleted key's slot starts null on a thread that had set the old one",
+          k2 == k1 && reused && pthread_setspecific(k2, path) == 0 && pthread_getspecific(k2) == path, 0);
+    for (int i = 0; i < 8; ++i) pthread_key_delete(slots[i]);
+
+    // As on a device: SELinux keeps the zygote from tracing its apps, so TRACEME is refused (EACCES), every
+    // time; a request for a tracee the process does not have is ESRCH; attaching to itself is EPERM.
+    check("ptrace(PTRACE_TRACEME) is refused with EACCES, as on a device",
+          ptrace(0, 0, 0, 0) == -1 && *__errno() == 13 && ptrace(0, 0, 0, 0) == -1 && *__errno() == 13, 0);
+    check("ptrace(PTRACE_PEEKDATA) of no tracee: ESRCH", ptrace(2, 12345, 0, 0) == -1 && *__errno() == 3, 0);
+    check("ptrace(PTRACE_ATTACH) to itself: EPERM", ptrace(16, getpid(), 0, 0) == -1 && *__errno() == 1, 0);
+    snprintf(b, sizeof b, "%s/times.bin", dir);
+    check("fchmodat is accepted", fchmodat(-100, b, 0600, 0) == 0, 0);
+    // The lines are the run log's: "[E] bionic_guest: syslog 7", and no masked one.
+    openlog("bionic_guest", 0, 0);
+    syslog(3, "%s %d", "syslog", 7);
+    check("setlogmask: the mask that was", setlogmask(1 << 3) == 0xff && setlogmask(0) == 1 << 3, 0);
+    syslog(6, "masked");
+    setlogmask(0xff);
+    check("__android_log_buf_write / _print log a line",
+          __android_log_buf_write(0, 4, "bionic_guest", "buf_write") == 1 &&
+              __android_log_buf_print(0, 4, "bionic_guest", "buf_print %d", 7) == 1, 0);
+}
+
+// V8's page allocator (J2V8, React Native): it reserves with mmap(PROT_NONE),
+// opens and closes pieces with mprotect, sets PROT_NONE guard pages beside a
+// code chunk over pages it never opened, and drops pages with MADV_DONTNEED or
+// a PROT_NONE MAP_FIXED over them. On Windows a range is a run of regions in
+// one or more allocations, reserved or committed; Linux sees only pages.
+static void test_page_permissions(void) {
+    const size_t kMb = 1UL << 20;
+    // Each step needs the ones before it (a failed mprotect leaves pages that
+    // fault), so after the first failure the rest fail without being run.
+#define STEP(what, cond) check(what, ok = ok && (cond), 0)
+    char* r = mmap(0, 64 * kMb, 0, 0x4022, -1, 0);  // PROT_NONE, MAP_PRIVATE | ANONYMOUS | NORESERVE
+    char* chunk = r + kMb;
+    int ok = r != (char*)-1;
+    STEP("mprotect opens a piece of a PROT_NONE reservation",
+         mprotect(chunk, 256 * 1024, 3) == 0 && (chunk[100] = 42) == 42);
+    STEP("mprotect PROT_NONE on reserved pages never opened (a guard page)",
+         mprotect(chunk + 256 * 1024, 4096, 0) == 0);
+    STEP("mprotect PROT_NONE over opened and reserved pages, then back: the contents stay",
+         mprotect(chunk, 256 * 1024 + 8192, 0) == 0 && mprotect(chunk, 256 * 1024, 3) == 0 && chunk[100] == 42);
+    STEP("mprotect read-only, then read-execute, over opened and reserved pages",
+         mprotect(chunk, 512 * 1024, 1) == 0 && chunk[100] == 42 && chunk[300 * 1024] == 0 &&
+             mprotect(chunk, 512 * 1024, 5) == 0 && mprotect(chunk, 512 * 1024, 3) == 0);
+    STEP("madvise(MADV_DONTNEED) over opened and reserved pages: zeros, still writable",
+         madvise(chunk, 2 * kMb, 4) == 0 && chunk[100] == 0 && (chunk[100] = 1) == 1);
+    STEP("madvise(MADV_DONTNEED) of PROT_NONE pages: zeros once opened again",
+         mprotect(chunk, 4096, 0) == 0 && madvise(chunk, 4096, 4) == 0 && mprotect(chunk, 4096, 3) == 0 &&
+             chunk[100] == 0);
+    // A PROT_NONE MAP_FIXED over a piece (V8's DecommitPages), then opened with mprotect: fresh zeros.
+    STEP("mmap(PROT_NONE, MAP_FIXED) drops pages; mprotect opens them as zeros",
+         (chunk[8192] = 7) == 7 && mmap(chunk, 65536, 0, 0x32, -1, 0) == chunk && mprotect(chunk, 65536, 3) == 0 &&
+             chunk[8192] == 0);
+    STEP("mprotect of an unaligned address fails with EINVAL", mprotect(chunk + 1, 4096, 3) == -1 && *__errno() == 22);
+    STEP("mprotect of no bytes succeeds", mprotect(chunk, 0, 3) == 0);
+    if (r != (char*)-1) munmap(r, 64 * kMb);
+
+    // Two mappings side by side, made separately: on Windows two allocations,
+    // which one VirtualProtect, VirtualAlloc or VirtualFree cannot span.
+    char* two = mmap(0, 4 * kMb, 0, 0x22, -1, 0);
+    char* edge = two + 2 * kMb;
+    ok = two != (char*)-1;
+    STEP("two PROT_NONE mappings made side by side with MAP_FIXED",
+         munmap(two, 4 * kMb) == 0 && mmap(two, 2 * kMb, 0, 0x32, -1, 0) == two &&
+             mmap(edge, 2 * kMb, 0, 0x32, -1, 0) == edge);
+    STEP("mprotect read-write across two mappings",
+         mprotect(edge - 65536, 131072, 3) == 0 && (edge[-1] = 1) == 1 && (edge[0] = 2) == 2);
+    STEP("mprotect across two mappings to PROT_NONE and back keeps both sides",
+         mprotect(two, 4 * kMb, 0) == 0 && mprotect(edge - 65536, 131072, 3) == 0 && edge[-1] == 1 && edge[0] == 2);
+    STEP("madvise(MADV_DONTNEED) across two mappings", madvise(two, 4 * kMb, 4) == 0 && edge[-1] == 0 && edge[0] == 0);
+    STEP("mmap(MAP_FIXED) read-write across two mappings: zeros",
+         (edge[4096] = 3) == 3 && mmap(edge - kMb, 2 * kMb, 3, 0x32, -1, 0) == edge - kMb && edge[4096] == 0 &&
+             (edge[-4096] = 4) == 4);
+    STEP("munmap of a range made of two mappings", munmap(two, 4 * kMb) == 0);
+    STEP("mprotect of unmapped memory fails with ENOMEM", mprotect(two, 4096, 3) == -1 && *__errno() == 12);
+#undef STEP
+}
+
+// The calls Bionic makes out of other calls (derived.cpp): missing, each answered 0.
+extern FILE* stderr;
+int ffs(int);
+int ffsl(long);
+int ffsll(long long);
+int toascii(int);
+int _tolower(int);
+int _toupper(int);
+int isfinite(double);
+int isnormal(double);
+void* reallocarray(void*, size_t, size_t);
+void warn(const char*, ...);
+void warnx(const char*, ...);
+void error(int, int, const char*, ...);
+void error_at_line(int, int, const char*, unsigned, const char*, ...);
+extern unsigned error_message_count;
+extern int error_one_per_line;
+void psignal(int, const char*);
+int sigblock(int);
+int sigsetmask(int);
+int sighold(int);
+int sigrelse(int);
+int sigignore(int);
+void* sigset(int, void*);
+int siginterrupt(int, int);
+int seteuid(unsigned);
+int setresuid(unsigned, unsigned, unsigned);
+int getresuid(unsigned*, unsigned*, unsigned*);
+int getgroups(int, unsigned*);
+int setgroups(size_t, const unsigned*);
+int lockf(int, int, off_t);
+int ftok(const char*, int);
+char* mktemp(char*);
+char* tempnam(const char*, const char*);
+char* ttyname(int);
+void* catopen(const char*, int);
+char* catgets(void*, int, int, const char*);
+int catclose(void*);
+void* sem_open(const char*, int, ...);
+void* sbrk(long);
+const char* hstrerror(int);
+int wcwidth(wchar_t);
+int wcswidth(const wchar_t*, size_t);
+wchar_t* fgetws(wchar_t*, int, FILE*);
+int posix_spawnattr_init(void**);
+int posix_spawnattr_destroy(void**);
+int posix_spawnattr_setpgroup(void**, int);
+int posix_spawnattr_getpgroup(void* const*, int*);
+int fflush(FILE*);
+int rand_r(unsigned*);
+extern int signgam;
+double lgamma(double);
+int sched_setscheduler(int, int, const int*);
+int pthread_mutexattr_getpshared(const long*, int*);
+int pthread_mutexattr_setpshared(long*, int);
+int fchdir(int);
+long telldir(DIR*);
+void seekdir(DIR*, long);
+int ftrylockfile(FILE*);
+FILE* fmemopen(void*, size_t, const char*);
+FILE* open_memstream(char**, size_t*);
+unsigned long android_fdsan_create_owner_tag(unsigned, unsigned long);
+const char* android_fdsan_get_tag_type(unsigned long);
+unsigned long android_fdsan_get_tag_value(unsigned long);
+unsigned long android_fdsan_get_owner_tag(int);
+void android_fdsan_exchange_owner_tag(int, unsigned long, unsigned long);
+int android_fdsan_close_with_tag(int, unsigned long);
+static void test_derived_calls(const char* dir) {
+    char b[512], path[512];
+    check("ffs, ffsl, ffsll count from one", ffs(0) == 0 && ffs(8) == 4 && ffsl(1L << 40) == 41 &&
+                                                 ffsll(1LL << 63) == 64, 0);
+    check("toascii, _tolower, _toupper", toascii(0xc1) == 'A' && _tolower('Q') == 'q' && _toupper('q') == 'Q', 0);
+    check("isfinite, isnormal", isfinite(1.0) && !isfinite(1e308 * 10) && isnormal(1.0) && !isnormal(4e-320), 0);
+    int* grown = reallocarray(0, 4, sizeof(int));
+    check("reallocarray allocates", grown != 0, 0);
+    grown[3] = 7;
+    check("reallocarray refuses a product that overflows: ENOMEM, the block kept",
+          reallocarray(grown, 1UL << 62, 8) == 0 && *__errno() == 12 && grown[3] == 7, 0);
+    free(grown);
+
+    // stderr into a file, to read what was written.
+    snprintf(path, sizeof path, "%s/stderr.txt", dir);
+    FILE* kept = stderr;
+    stderr = fopen(path, "w");
+    *__errno() = 2;
+    warn("%s %d", "opening", 5);
+    const int kept_errno = *__errno() == 2;
+    warnx("plain");
+    error(0, 13, "no %s", "way");
+    error_one_per_line = 1;
+    error_at_line(0, 0, "a.c", 3, "once");
+    error_at_line(0, 0, "a.c", 3, "once");
+    error_one_per_line = 0;
+    psignal(11, "died");
+    fclose(stderr);
+    stderr = kept;
+    int fd = open(path, 0);
+    memset(b, 0, sizeof b);
+    read(fd, b, sizeof b - 1);
+    close(fd);
+    unlink(path);
+    check("warn: the message and errno's text", strstr(b, ": opening 5: No such file or directory\n") != 0, b);
+    check("warn leaves errno as it was", kept_errno, 0);
+    check("warnx: the message alone", strstr(b, ": plain\n") != 0, b);
+    check("error: the message and the error's text", strstr(b, ": no way: Permission denied\n") != 0, b);
+    const char* once = strstr(b, ":a.c:3: once\n");
+    check("error_at_line, once per line with error_one_per_line", once && !strstr(once + 12, "once"), b);
+    check("error_message_count", error_message_count == 2, 0);
+    check("psignal", strstr(b, "died: Segmentation fault\n") != 0, b);
+
+    // Old signal calls: SIGUSR2 is 12, its bit in a BSD mask 0x800.
+    check("sighold, sigblock, sigrelse, sigsetmask share one mask",
+          sighold(12) == 0 && (sigblock(0) & 0x800) && sigrelse(12) == 0 && !(sigsetmask(0x800) & 0x800) &&
+              (sigsetmask(0) & 0x800),
+          0);
+    check("sigset sets, holds and says it was held",
+          sigset(12, (void*)1) == (void*)0 && sigset(12, (void*)2) == (void*)1 && sigset(12, (void*)0) == (void*)2 &&
+              !(sigblock(0) & 0x800),
+          0);
+    unsigned long all = ~0ul, now = 0;
+    syscall(14, 2, &(unsigned long){0}, 0, 8);  // rt_sigprocmask(SIG_SETMASK, none): the kernel filters nothing
+    syscall(14, 2, 0, &now, 8);
+    int raw_clear = now == 0;
+    sigprocmask(2, &all, 0);
+    syscall(14, 2, 0, &now, 8);
+    int blocked = (now >> 31 & 0x1ff) == 1;  // signals 32 to 40
+    sigprocmask(1, &all, 0);
+    syscall(14, 2, 0, &now, 8);
+    check("libc's reserved signals: 32 stays blocked, 33 to 40 unblocked",
+          raw_clear && blocked && now == kTimerSignal, 0);
+    check("sigignore, siginterrupt", sigignore(12) == 0 && siginterrupt(12, 1) == 0 && sigset(12, 0) == (void*)1, 0);
+    check("sighold refuses signal 65: EINVAL", sighold(65) == -1 && *__errno() == 22, 0);
+
+    // One user, one group, and no way to another.
+    unsigned r = 1, e = 2, s = 3, groups[8] = {0};
+    check("getresuid is the app's uid", getresuid(&r, &e, &s) == 0 && r == getuid() && e == r && s == r, 0);
+    check("setresuid to what it is", setresuid(r, -1u, r) == 0 && seteuid(r) == 0, 0);
+    check("setresuid to root: EPERM", setresuid(0, 0, 0) == -1 && *__errno() == 1, 0);
+    check("getgroups has inet's group", getgroups(0, 0) == 4 && getgroups(8, groups) == 4 && groups[0] == 3003, 0);
+    check("setgroups: EPERM", setgroups(1, groups) == -1 && *__errno() == 1, 0);
+
+    // Files.
+    snprintf(path, sizeof path, "%s/derived.txt", dir);
+    put_file(path, "\xd7\x90z\nend");
+    fd = open(path, 2);
+    check("lockf locks, tests its own lock as free, unlocks",
+          lockf(fd, 2, 0) == 0 && lockf(fd, 3, 0) == 0 && lockf(fd, 0, 0) == 0, 0);
+    check("lockf refuses an unknown command: EINVAL", lockf(fd, 9, 0) == -1 && *__errno() == 22, 0);
+    check("ttyname of a file is null: ENOTTY", ttyname(fd) == 0 && *__errno() == 25, 0);
+    close(fd);
+    const int key = ftok(path, 'k');
+    check("ftok: the id on top, the same for the same file",
+          (key >> 24) == 'k' && ftok(path, 'k') == key && ftok("/no/such/file", 1) == -1, 0);
+    FILE* f = fopen(path, "r");
+    wchar_t w[8];
+    check("fgetws reads a line of UTF-8 with its newline",
+          f && fgetws(w, 8, f) == w && w[0] == 0x5d0 && w[1] == 'z' && w[2] == '\n' && w[3] == 0, 0);
+    check("fgetws reads the last line, then null", fgetws(w, 3, f) == w && w[1] == 'n' && w[2] == 0 &&
+                                                       fgetws(w, 8, f) == w && w[0] == 'd' && !fgetws(w, 8, f), 0);
+    fclose(f);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/tXXXXXX", dir);
+    struct stat st;
+    check("mktemp names a file that is not there", mktemp(path) == path && *path && !strstr(path, "XXXXXX") &&
+                                                       stat(path, &st) == -1, path);
+    char* temp = tempnam(dir, "pre");
+    check("tempnam", temp && strstr(temp, "/pre"), temp);
+    free(temp);
+
+    // A FILE over memory.
+    char mem[8] = "ab\ncd";
+    f = fmemopen(mem, 5, "r");
+    check("fmemopen reads the buffer, no further than its size",
+          f && fgets(b, 9, f) && !strcmp(b, "ab\n") && fgets(b, 9, f) && !strcmp(b, "cd") && !fgets(b, 9, f) &&
+              fclose(f) == 0, 0);
+    f = fmemopen(mem, sizeof mem, "w");
+    const int cleared = f && mem[0] == 0;
+    fprintf(f, "x=%d", 42);
+    check("fmemopen writes into the buffer at fflush", cleared && fflush(f) == 0 && !strcmp(mem, "x=42"), mem);
+    fprintf(f, "+more");
+    check("fmemopen past its size: ENOSPC", fclose(f) != 0 && *__errno() == 28 && !memcmp(mem, "x=42+mo", 8), 0);
+    char* grow = 0;
+    size_t grow_size = 9;
+    f = open_memstream(&grow, &grow_size);
+    fprintf(f, "%s", "hello");
+    const int flushed = fflush(f) == 0 && grow_size == 5 && !strcmp(grow, "hello");
+    fprintf(f, " there");
+    check("open_memstream: the text and its length at fflush and fclose",
+          flushed && fclose(f) == 0 && grow_size == 11 && !strcmp(grow, "hello there"), grow);
+    free(grow);
+
+    // Descriptors and their owners, directories, the stream's lock.
+    snprintf(path, sizeof path, "%s/owned.txt", dir);
+    fd = open(path, 01102, 0600);
+    const unsigned long tag = android_fdsan_create_owner_tag(3, 0x1234);
+    android_fdsan_exchange_owner_tag(fd, 0, tag);
+    check("fdsan tags: the type, the value, the descriptor's",
+          tag == 0x0300000000001234UL && !strcmp(android_fdsan_get_tag_type(tag), "unique_fd") &&
+              android_fdsan_get_tag_value(tag) == 0x1234 && android_fdsan_get_owner_tag(fd) == tag, 0);
+    check("android_fdsan_close_with_tag closes", android_fdsan_close_with_tag(fd, tag) == 0 &&
+                                                     android_fdsan_get_owner_tag(fd) == 0 && close(fd) == -1, 0);
+    DIR* d = opendir(dir);
+    struct dirent* entry = readdir(d);
+    const long place = telldir(d);
+    entry = readdir(d);
+    snprintf(b, sizeof b, "%s", entry->d_name);
+    while (readdir(d)) {}
+    seekdir(d, place);
+    entry = readdir(d);
+    check("seekdir goes back to telldir's place", entry && !strcmp(entry->d_name, b), b);
+    closedir(d);
+    unlink(path);
+    unsigned seed = 1;
+    check("rand_r is Bionic's sequence", rand_r(&seed) == 1103527590 && rand_r(&seed) == 377401575, 0);
+
+    signgam = 0;
+    lgamma(-0.5);
+    const int minus = signgam;
+    lgamma(3.0);
+    check("lgamma leaves the sign in signgam", minus == -1 && signgam == 1, 0);
+    const int zero = 0, ten = 10;
+    check("sched_setscheduler: the ordinary policy, and EPERM for a real-time one",
+          sched_setscheduler(0, 0, &zero) == 0 && sched_setscheduler(0, 1, &ten) == -1 && *__errno() == 1 &&
+              sched_setscheduler(0, 0, &ten) == -1 && *__errno() == 22, 0);
+    long shared_attr = 0;
+    int shared = 7;
+    check("pthread_mutexattr_getpshared", pthread_mutexattr_getpshared(&shared_attr, &shared) == 0 && shared == 0 &&
+                                              pthread_mutexattr_setpshared(&shared_attr, 1) == 0 &&
+                                              pthread_mutexattr_getpshared(&shared_attr, &shared) == 0 && shared == 1, 0);
+
+    // What Android has only the name of.
+    check("message catalogues", catopen("x", 0) == (void*)-1 && !strcmp(catgets(0, 1, 1, "dflt"), "dflt") &&
+                                    catclose(0) == -1 && *__errno() == 9, 0);
+    check("sem_open: ENOSYS", sem_open("/s", 0) == 0 && *__errno() == 38, 0);
+    check("sbrk fails", sbrk(4096) == (void*)-1 && *__errno() == 12, 0);
+    check_str("hstrerror", hstrerror(1), "Unknown host");
+    void* attr = 0;
+    int group = 0;
+    check("posix_spawnattr_getpgroup", posix_spawnattr_init(&attr) == 0 && posix_spawnattr_setpgroup(&attr, 9) == 0 &&
+                                           posix_spawnattr_getpgroup(&attr, &group) == 0 && group == 9 &&
+                                           posix_spawnattr_destroy(&attr) == 0, 0);
+
+    const wchar_t ascii[] = {'a', 'b', 0};
+    check("wcwidth of ASCII and controls", wcwidth('a') == 1 && wcwidth(0) == 0 && wcwidth(7) == -1 &&
+                                               wcswidth(ascii, 9) == 2 && wcswidth(ascii, 1) == 1, 0);
+    // Past ASCII it is ICU's to say; a system without icu.dll says -1, as Bionic without its ICU.
+    check("wcwidth: wide, combining, jamo",
+          wcwidth(0x5d0) == -1 || (wcwidth(0x5d0) == 1 && wcwidth(0x4e2d) == 2 && wcwidth(0x301) == 0 &&
+                                   wcwidth(0x1160) == 0 && wcwidth(0xac00) == 2 && wcwidth(0x200b) == 0), 0);
+}
+
+EXPORT int bionic_test(const char* dir) {
+    printf("Bionic shim, from guest code\n");
+    test_printf();
+    test_strings();
+    test_threads();
+    test_tls();
+    test_locale_and_syscall();
+    test_malloc_usable_size();
+    test_event_fds();
+    test_select_short_sets();
+    test_sockets();
+    test_socketpair_rights();
+    test_socketpair_semantics();
+    test_network();
+    test_looper();
+    test_files(dir);
+    test_wide_stdio(dir);
+    test_search_and_small_libc(dir);
+    test_users_and_groups();
+    test_bionic_names();
+    test_time_zones();
+    test_net_databases_and_mounts(dir);
+    test_at_and_cacerts(dir);
+    test_zlib(dir);
+    test_rand48_statfs_getopt(dir);
+    test_misc();
+    test_page_permissions();
+    test_signals_and_paths(dir);
+    test_signal_delivery();
+    test_signal_ends_wait();
+    test_timers();
+    test_sweep_gaps(dir);
+    test_missing_forms(dir);
+    test_derived_calls(dir);
+    test_file_modes(dir);
+    test_flock(dir);
+    test_record_locks(dir);
+    test_unix_sockets();
+    test_inotify(dir);
+    test_signalfd();
+    test_splice(dir);
+    test_glob_and_nftw(dir);
+    test_popular_imports(dir);
+    test_fenv_and_stack_guard();
+    return failures;
+}
